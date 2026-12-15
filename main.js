@@ -1,8 +1,7 @@
 /* Us: a small Obsidian plugin for a shared couple folder.
  * Plain JavaScript, no build step. Works on desktop and iPhone.
- * v0.3: every item is its own note, in its own folder:
- *   Worries/, Date ideas/, To-dos/, Future conversations/
- * Little notes stay in one running file (Little notes.md).
+ * v0.4: one note per item for Worries/, Date ideas/, Future conversations/.
+ * To-dos and little notes stay in one file each (To-dos.md, Little notes.md).
  */
 const {
   Plugin, Modal, Setting, Notice, PluginSettingTab, TFile, Menu,
@@ -15,7 +14,6 @@ const DEFAULTS = { myName: "", partnerName: "Partner", folder: "Us" };
 const KINDS = {
   worry: { folder: "Worries", statuses: ["open", "answered"] },
   date: { folder: "Date ideas", statuses: ["idea", "planned", "done"] },
-  todo: { folder: "To-dos", statuses: ["open", "done"] },
   talk: { folder: "Future conversations", statuses: ["to talk about", "agreed", "not now"] },
 };
 
@@ -132,7 +130,7 @@ module.exports = class UsPlugin extends Plugin {
     cmd("date-idea", "Add a date idea", () => this.dateIdea());
     cmd("show-dates", "Show date ideas", () => this.showList("date", ["idea", "planned"]));
     cmd("todo", "Add a shared to-do", () => this.todo());
-    cmd("show-todos", "Show open to-dos", () => this.showList("todo", ["open"]));
+    cmd("show-todos", "Open the to-do list", () => this.openTodos());
     cmd("future-conversation", "Add a future conversation", () => this.futureConversation());
     cmd("show-talks", "Show future conversations", () => this.showList("talk", ["to talk about", "agreed"]));
     cmd("agree", "I agree to this conversation", () => this.agree());
@@ -195,7 +193,7 @@ module.exports = class UsPlugin extends Plugin {
     add("Show date ideas", "map", () => this.showList("date", ["idea", "planned"]));
     menu.addSeparator();
     add("Add a shared to-do", "check-square", () => this.todo());
-    add("Show open to-dos", "list-checks", () => this.showList("todo", ["open"]));
+    add("Open the to-do list", "list-checks", () => this.openTodos());
     menu.addSeparator();
     add("Add a future conversation", "message-circle", () => this.futureConversation());
     add("Show future conversations", "messages-square", () => this.showList("talk", ["to talk about", "agreed"]));
@@ -220,7 +218,7 @@ module.exports = class UsPlugin extends Plugin {
   changeStatus() {
     const file = this.app.workspace.getActiveFile();
     const kind = this.kindOf(file);
-    if (!kind) { new Notice("Open a worry, date idea, to-do or future conversation first."); return; }
+    if (!kind) { new Notice("Open a worry, date idea or future conversation first."); return; }
     new PickModal(this.app, KINDS[kind].statuses, (s) => s, async (s) => {
       await this.app.fileManager.processFrontMatter(file, (fm) => { fm.status = s; fm.updated = stamp(); });
       new Notice(`Status: ${s}`);
@@ -289,20 +287,23 @@ module.exports = class UsPlugin extends Plugin {
     }).open();
   }
 
-  /* 4. Shared to-dos: one note each */
+  /* 4. Shared to-dos: one checklist file */
+  todoFile() {
+    return this.getOrCreate(this.p("To-dos.md"), "# Shared to-dos\n\n## To do\n\n## Done\n");
+  }
+
   todo() {
     const name = this.me(); if (!name) return;
     new TextModal(this.app, "Add a shared to-do", "e.g. Book restaurant for Saturday", false, async (text) => {
-      const body = [
-        yaml({ type: "todo", status: "open", added_by: name, created: stamp(), due: "" }),
-        `# ${text}`,
-        "",
-        "## Notes",
-        "",
-      ].join("\n");
-      await this.newNote("todo", text, body);
-      new Notice("To-do added. Change status to done when finished.");
+      const file = await this.todoFile();
+      await this.app.vault.process(file, (d) => insertUnderHeading(d, "## To do", `- [ ] ${text} (${name})`, false));
+      new Notice("To-do added.");
     }).open();
+  }
+
+  async openTodos() {
+    const file = await this.todoFile();
+    await this.app.workspace.getLeaf(false).openFile(file);
   }
 
   /* 5. Future conversations: one note each, agreed only when both agree */
