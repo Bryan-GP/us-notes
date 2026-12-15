@@ -4,7 +4,7 @@
  * To-dos and little notes stay in one file each (To-dos.md, Little notes.md).
  */
 const {
-  Plugin, Modal, Setting, Notice, PluginSettingTab, TFile, Menu,
+  Plugin, Modal, Setting, Notice, PluginSettingTab, TFile, TFolder, Menu,
   FuzzySuggestModal, normalizePath, moment,
 } = require("obsidian");
 
@@ -30,6 +30,11 @@ function safeName(text) {
     .split(/\s+/)
     .slice(0, 6)
     .join(" ") || "note";
+}
+
+/* Names match even after renaming with emojis: "📅 Date ideas" = "Date ideas". */
+function plain(name) {
+  return name.replace(/\.md$/i, "").replace(/[^\p{L}\p{N}]+/gu, " ").trim().toLowerCase();
 }
 
 function yaml(obj) {
@@ -138,7 +143,22 @@ module.exports = class UsPlugin extends Plugin {
   async saveSettings() { await this.saveData(this.settings); }
 
   /* paths and names */
-  p(sub) { return normalizePath(`${this.settings.folder}/${sub}`); }
+  p(sub) { return this.real(`${this.settings.folder}/${sub}`); }
+
+  /* Find the real path, allowing for renamed folders/files (emojis etc.).
+   * Each part is matched by its plain name; unknown parts keep the default name. */
+  real(path) {
+    const parts = normalizePath(path).split("/");
+    let folder = this.app.vault.getRoot();
+    const out = [];
+    for (const part of parts) {
+      const kids = folder instanceof TFolder ? folder.children : [];
+      const hit = kids.find((c) => c.name === part) || kids.find((c) => plain(c.name) === plain(part));
+      if (hit) { out.push(hit.name); folder = hit; }
+      else { out.push(part); folder = null; }
+    }
+    return normalizePath(out.join("/"));
+  }
   me() {
     if (!this.settings.myName) {
       new Notice("Us: set your name in Settings → Us first.");
