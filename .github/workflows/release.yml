@@ -1,0 +1,28 @@
+name: Release
+
+# Every push to main: if manifest.json has a new version, publish a release
+# with main.js, manifest.json and styles.css attached (what BRAT needs).
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Publish release if the version is new
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          VERSION=$(jq -r .version manifest.json)
+          if gh release view "$VERSION" >/dev/null 2>&1; then
+            echo "Release $VERSION already exists. Nothing to do."
+          else
+            gh release create "$VERSION" main.js manifest.json styles.css \
+              --title "$VERSION" --notes "Us plugin $VERSION"
+          fi
