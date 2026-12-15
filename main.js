@@ -1,6 +1,8 @@
 /* Us: a small Obsidian plugin for a shared couple folder.
  * Plain JavaScript, no build step. Works on desktop and iPhone.
- * Phase 1: worries with replies, little notes, date ideas, to-dos.
+ * v0.3: every item is its own note, in its own folder:
+ *   Worries/, Date ideas/, To-dos/, Future conversations/
+ * Little notes stay in one running file (Little notes.md).
  */
 const {
   Plugin, Modal, Setting, Notice, PluginSettingTab, TFile, Menu,
@@ -8,6 +10,14 @@ const {
 } = require("obsidian");
 
 const DEFAULTS = { myName: "", partnerName: "Partner", folder: "Us" };
+
+/* Each kind of item: its folder and the statuses it can have (first = new). */
+const KINDS = {
+  worry: { folder: "Worries", statuses: ["open", "answered"] },
+  date: { folder: "Date ideas", statuses: ["idea", "planned", "done"] },
+  todo: { folder: "To-dos", statuses: ["open", "done"] },
+  talk: { folder: "Future conversations", statuses: ["to talk about", "agreed", "not now"] },
+};
 
 /* ---------- small helpers ---------- */
 
@@ -22,6 +32,19 @@ function safeName(text) {
     .split(/\s+/)
     .slice(0, 6)
     .join(" ") || "note";
+}
+
+function yaml(obj) {
+  const lines = Object.entries(obj).map(([k, v]) => {
+    if (typeof v === "boolean") return `${k}: ${v}`;
+    if (Array.isArray(v)) return `${k}: ${JSON.stringify(v)}`;
+    return `${k}: ${JSON.stringify(String(v))}`;
+  });
+  return ["---", ...lines, "---"].join("\n");
+}
+
+function quote(text) {
+  return text.split("\n").map((l) => `> ${l}`).join("\n");
 }
 
 /* Put `line` inside the section that starts with `heading`.
@@ -77,17 +100,19 @@ class TextModal extends Modal {
   onClose() { this.contentEl.empty(); }
 }
 
-/* ---------- list of open worries ---------- */
+/* ---------- pick from a list ---------- */
 
-class OpenWorriesModal extends FuzzySuggestModal {
-  constructor(app, files) {
+class PickModal extends FuzzySuggestModal {
+  constructor(app, items, label, onPick, placeholder) {
     super(app);
-    this.files = files;
-    this.setPlaceholder("Open worries (waiting for a reply)");
+    this.items = items;
+    this.label = label;
+    this.onPick = onPick;
+    this.setPlaceholder(placeholder);
   }
-  getItems() { return this.files; }
-  getItemText(file) { return file.basename; }
-  onChooseItem(file) { this.app.workspace.getLeaf(false).openFile(file); }
+  getItems() { return this.items; }
+  getItemText(item) { return this.label(item); }
+  onChooseItem(item) { this.onPick(item); }
 }
 
 /* ---------- the plugin ---------- */
@@ -99,18 +124,24 @@ module.exports = class UsPlugin extends Plugin {
 
     this.addRibbonIcon("heart", "Us", (evt) => this.showMenu(evt));
 
-    this.addCommand({ id: "new-worry", name: "New worry", callback: () => this.newWorry() });
-    this.addCommand({ id: "reply", name: "Reply to this worry", callback: () => this.reply() });
-    this.addCommand({ id: "open-worries", name: "Show open worries", callback: () => this.openWorries() });
-    this.addCommand({ id: "little-note", name: "Leave a little note", callback: () => this.littleNote() });
-    this.addCommand({ id: "date-idea", name: "Add a date idea", callback: () => this.dateIdea() });
-    this.addCommand({ id: "todo", name: "Add a shared to-do", callback: () => this.todo() });
-    this.addCommand({ id: "future-conversation", name: "Add a future conversation", callback: () => this.futureConversation() });
+    const cmd = (id, name, fn) => this.addCommand({ id, name, callback: fn });
+    cmd("new-worry", "New worry", () => this.newWorry());
+    cmd("reply", "Reply to this worry", () => this.reply());
+    cmd("open-worries", "Show open worries", () => this.showList("worry", ["open"]));
+    cmd("little-note", "Leave a little note", () => this.littleNote());
+    cmd("date-idea", "Add a date idea", () => this.dateIdea());
+    cmd("show-dates", "Show date ideas", () => this.showList("date", ["idea", "planned"]));
+    cmd("todo", "Add a shared to-do", () => this.todo());
+    cmd("show-todos", "Show open to-dos", () => this.showList("todo", ["open"]));
+    cmd("future-conversation", "Add a future conversation", () => this.futureConversation());
+    cmd("show-talks", "Show future conversations", () => this.showList("talk", ["to talk about", "agreed"]));
+    cmd("agree", "I agree to this conversation", () => this.agree());
+    cmd("status", "Change status of this note", () => this.changeStatus());
   }
 
   async saveSettings() { await this.saveData(this.settings); }
 
-  /* paths */
+  /* paths and names */
   p(sub) { return normalizePath(`${this.settings.folder}/${sub}`); }
   me() {
     if (!this.settings.myName) {
@@ -119,6 +150,14 @@ module.exports = class UsPlugin extends Plugin {
     }
     return this.settings.myName;
   }
+  kindOf(file) {
+    if (!file) return null;
+    for (const [k, v] of Object.entries(KINDS)) {
+      if (file.path.startsWith(this.p(v.folder) + "/")) return k;
+    }
+    return null;
+  }
+  fm(file) { return this.app.metadataCache.getFileCache(file)?.frontmatter || {}; }
 
   async ensureFolder(path) {
     if (!this.app.vault.getAbstractFileByPath(path)) await this.app.vault.createFolder(path);
@@ -132,56 +171,88 @@ module.exports = class UsPlugin extends Plugin {
     return this.app.vault.create(path, initial);
   }
 
+  /* One new note per item: "<folder>/DD-MM-YYYY <first words>.md" (never overwrites). */
+  async newNote(kind, title, content) {
+    const folder = this.p(KINDS[kind].folder);
+    await this.ensureFolder(folder);
+    const base = `${folder}/${moment().format("DD-MM-YYYY")} ${safeName(title)}`;
+    let path = normalizePath(`${base}.md`);
+    for (let n = 2; this.app.vault.getAbstractFileByPath(path); n++) path = normalizePath(`${base} ${n}.md`);
+    const file = await this.app.vault.create(path, content);
+    await this.app.workspace.getLeaf(false).openFile(file);
+    return file;
+  }
+
   showMenu(evt) {
     const menu = new Menu();
     const add = (title, icon, fn) => menu.addItem((i) => i.setTitle(title).setIcon(icon).onClick(fn));
     add("New worry", "cloud-rain", () => this.newWorry());
-    add("Reply to this worry", "heart", () => this.reply());
-    add("Show open worries", "list", () => this.openWorries());
+    add("Show open worries", "list", () => this.showList("worry", ["open"]));
+    menu.addSeparator();
     add("Leave a little note", "mail", () => this.littleNote());
+    menu.addSeparator();
     add("Add a date idea", "map-pin", () => this.dateIdea());
+    add("Show date ideas", "map", () => this.showList("date", ["idea", "planned"]));
+    menu.addSeparator();
     add("Add a shared to-do", "check-square", () => this.todo());
+    add("Show open to-dos", "list-checks", () => this.showList("todo", ["open"]));
+    menu.addSeparator();
     add("Add a future conversation", "message-circle", () => this.futureConversation());
+    add("Show future conversations", "messages-square", () => this.showList("talk", ["to talk about", "agreed"]));
+    add("I agree to this conversation", "thumbs-up", () => this.agree());
+    menu.addSeparator();
+    add("Change status of this note", "tag", () => this.changeStatus());
     menu.showAtMouseEvent(evt);
+  }
+
+  /* A list of notes of one kind, filtered by status. */
+  showList(kind, statuses) {
+    const prefix = this.p(KINDS[kind].folder) + "/";
+    const order = KINDS[kind].statuses;
+    const files = this.app.vault.getMarkdownFiles()
+      .filter((f) => f.path.startsWith(prefix) && statuses.includes(this.fm(f).status))
+      .sort((a, b) => order.indexOf(this.fm(a).status) - order.indexOf(this.fm(b).status) || b.stat.ctime - a.stat.ctime);
+    if (!files.length) { new Notice(`Nothing in ${KINDS[kind].folder} right now. 💚`); return; }
+    new PickModal(this.app, files, (f) => `${this.fm(f).status} · ${f.basename}`,
+      (f) => this.app.workspace.getLeaf(false).openFile(f), `${KINDS[kind].folder}: pick one to open`).open();
+  }
+
+  changeStatus() {
+    const file = this.app.workspace.getActiveFile();
+    const kind = this.kindOf(file);
+    if (!kind) { new Notice("Open a worry, date idea, to-do or future conversation first."); return; }
+    new PickModal(this.app, KINDS[kind].statuses, (s) => s, async (s) => {
+      await this.app.fileManager.processFrontMatter(file, (fm) => { fm.status = s; fm.updated = stamp(); });
+      new Notice(`Status: ${s}`);
+    }, "New status").open();
   }
 
   /* 1. Worries */
   newWorry() {
     const name = this.me(); if (!name) return;
     new TextModal(this.app, "What's on your mind?", "Write it how it feels…", true, async (text) => {
-      const date = moment().format("DD-MM-YYYY");
-      const base = `Worries/${date} ${safeName(text)}`;
-      let path = this.p(`${base}.md`);
-      for (let n = 2; this.app.vault.getAbstractFileByPath(path); n++) path = this.p(`${base} ${n}.md`);
-      const quoted = text.split("\n").map((l) => `> ${l}`).join("\n");
       const body = [
-        "---",
-        `author: ${name}`,
-        "status: open",
-        `created: ${stamp()}`,
-        "---",
+        yaml({ type: "worry", author: name, status: "open", created: stamp() }),
         `> [!worry] ${name} · ${stamp()}`,
-        quoted,
+        quote(text),
         "",
         "## Replies",
         "",
       ].join("\n");
-      const file = await this.getOrCreate(path, body);
-      await this.app.workspace.getLeaf(false).openFile(file);
-      new Notice("Worry saved. It will show as open until it gets a reply.");
+      await this.newNote("worry", text, body);
+      new Notice("Worry saved. It shows as open until it gets a reply.");
     }).open();
   }
 
   reply() {
     const name = this.me(); if (!name) return;
     const file = this.app.workspace.getActiveFile();
-    if (!file || !file.path.startsWith(this.p("Worries/"))) {
+    if (this.kindOf(file) !== "worry") {
       new Notice("Open a worry note first, then reply.");
       return;
     }
     new TextModal(this.app, "Your reply", "Write your reply…", true, async (text) => {
-      const quoted = text.split("\n").map((l) => `> ${l}`).join("\n");
-      const block = `> [!reply] ${name} · ${stamp()}\n${quoted}`;
+      const block = `> [!reply] ${name} · ${stamp()}\n${quote(text)}`;
       await this.app.vault.process(file, (data) => insertUnderHeading(data, "## Replies", `\n${block}\n`, false));
       await this.app.fileManager.processFrontMatter(file, (fm) => {
         if (fm.author !== name) fm.status = "answered";
@@ -191,18 +262,7 @@ module.exports = class UsPlugin extends Plugin {
     }).open();
   }
 
-  openWorries() {
-    const prefix = this.p("Worries/");
-    const open = this.app.vault.getMarkdownFiles().filter((f) => {
-      if (!f.path.startsWith(prefix)) return false;
-      const fm = this.app.metadataCache.getFileCache(f)?.frontmatter;
-      return fm && fm.status === "open";
-    });
-    if (!open.length) { new Notice("No open worries. 💚"); return; }
-    new OpenWorriesModal(this.app, open).open();
-  }
-
-  /* 2. Little notes (newest at the top) */
+  /* 2. Little notes (one running file, newest at the top) */
   littleNote() {
     const name = this.me(); if (!name) return;
     new TextModal(this.app, "Leave a little note", "Short and sweet…", true, async (text) => {
@@ -213,47 +273,75 @@ module.exports = class UsPlugin extends Plugin {
     }).open();
   }
 
-  /* 3. Date ideas */
+  /* 3. Date ideas: one note each */
   dateIdea() {
     const name = this.me(); if (!name) return;
     new TextModal(this.app, "Add a date idea", "e.g. Sky Garden at sunset", false, async (text) => {
-      const file = await this.getOrCreate(this.p("Date ideas.md"), "# Date ideas\n\n## Ideas\n\n## Planned\n\n## Done\n");
-      await this.app.vault.process(file, (d) => insertUnderHeading(d, "## Ideas", `- [ ] ${text} (${name})`, false));
-      new Notice("Date idea added.");
+      const body = [
+        yaml({ type: "date-idea", status: "idea", added_by: name, created: stamp(), when: "" }),
+        `# ${text}`,
+        "",
+        "## Notes",
+        "",
+      ].join("\n");
+      await this.newNote("date", text, body);
+      new Notice("Date idea added. Change status to planned or done when it happens.");
     }).open();
   }
 
-  /* 4. Shared to-dos */
+  /* 4. Shared to-dos: one note each */
   todo() {
     const name = this.me(); if (!name) return;
     new TextModal(this.app, "Add a shared to-do", "e.g. Book restaurant for Saturday", false, async (text) => {
-      const file = await this.getOrCreate(this.p("To-dos.md"), "# Shared to-dos\n\n## To do\n\n## Done\n");
-      await this.app.vault.process(file, (d) => insertUnderHeading(d, "## To do", `- [ ] ${text} (${name})`, false));
-      new Notice("To-do added.");
+      const body = [
+        yaml({ type: "todo", status: "open", added_by: name, created: stamp(), due: "" }),
+        `# ${text}`,
+        "",
+        "## Notes",
+        "",
+      ].join("\n");
+      await this.newNote("todo", text, body);
+      new Notice("To-do added. Change status to done when finished.");
     }).open();
   }
 
-  /* 5. Future conversations (both must tick to agree) */
+  /* 5. Future conversations: one note each, agreed only when both agree */
   futureConversation() {
     const name = this.me(); if (!name) return;
-    const partner = this.settings.partnerName || "Partner";
     new TextModal(this.app, "What would you like to talk about?", "e.g. Saving for a trip together", false, (topic) => {
       new TextModal(this.app, "Why does it matter to you?", "One or two lines…", true, async (why) => {
-        const file = await this.getOrCreate(this.p("Future conversations.md"),
-          "# Future conversations 💬\n\n> Nothing here is agreed yet. A topic moves to ✅ Agreed only when both of us tick it.\n\n## 💭 To talk about\n\n## ✅ Agreed\n\n## ⏸ Not now\n");
-        const block = [
+        const body = [
+          yaml({ type: "future-conversation", status: "to talk about", raised_by: name, created: stamp(), agreed_by: [], talk_in_person: false }),
+          `# ${topic}`,
           "",
-          `### ${topic}`,
-          `- Raised by: ${name} · ${moment().format("DD MMM YYYY")}`,
-          `- Why it matters to me: ${why.replace(/\n+/g, " ")}`,
-          `- [ ] ${name} agrees`,
-          `- [ ] ${partner} agrees`,
-          "- [ ] Rather talk in person",
+          `## Why it matters to ${name}`,
+          quote(why),
+          "",
+          "## Notes",
+          "",
         ].join("\n");
-        await this.app.vault.process(file, (d) => insertUnderHeading(d, "## 💭 To talk about", block, false));
-        new Notice("Added. It's not agreed until you both tick it.");
+        await this.newNote("talk", topic, body);
+        new Notice("Added. It's not agreed until you both tap \"I agree\".");
       }).open();
     }).open();
+  }
+
+  async agree() {
+    const name = this.me(); if (!name) return;
+    const file = this.app.workspace.getActiveFile();
+    if (this.kindOf(file) !== "talk") {
+      new Notice("Open a future conversation first.");
+      return;
+    }
+    let agreed = false;
+    await this.app.fileManager.processFrontMatter(file, (fm) => {
+      const list = Array.isArray(fm.agreed_by) ? fm.agreed_by : [];
+      if (!list.includes(name)) list.push(name);
+      fm.agreed_by = list;
+      if (list.length >= 2) { fm.status = "agreed"; agreed = true; }
+      fm.updated = stamp();
+    });
+    new Notice(agreed ? "You both agree. ✅ Marked as agreed." : "Your agreement is saved. Waiting for the other person.");
   }
 };
 
@@ -266,21 +354,21 @@ class UsSettingTab extends PluginSettingTab {
     containerEl.empty();
     new Setting(containerEl)
       .setName("Your name")
-      .setDesc("Shown on your worries, replies and notes. Each person sets their own.")
+      .setDesc("Shown on everything you add. Each person sets their own.")
       .addText((t) => t.setValue(this.plugin.settings.myName).onChange(async (v) => {
         this.plugin.settings.myName = v.trim();
         await this.plugin.saveSettings();
       }));
     new Setting(containerEl)
       .setName("Partner's name")
-      .setDesc("Used for the 'agrees' tick boxes in Future conversations.")
+      .setDesc("The other person's name.")
       .addText((t) => t.setValue(this.plugin.settings.partnerName).onChange(async (v) => {
         this.plugin.settings.partnerName = v.trim() || "Partner";
         await this.plugin.saveSettings();
       }));
     new Setting(containerEl)
       .setName("Shared folder")
-      .setDesc("The folder you share with Relay. Default: Us")
+      .setDesc("The folder you share. Default: Us")
       .addText((t) => t.setValue(this.plugin.settings.folder).onChange(async (v) => {
         this.plugin.settings.folder = v.trim() || "Us";
         await this.plugin.saveSettings();
