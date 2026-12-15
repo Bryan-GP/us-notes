@@ -7,7 +7,7 @@ const {
   FuzzySuggestModal, normalizePath, moment,
 } = require("obsidian");
 
-const DEFAULTS = { myName: "", folder: "Us" };
+const DEFAULTS = { myName: "", partnerName: "Partner", folder: "Us" };
 
 /* ---------- small helpers ---------- */
 
@@ -105,6 +105,7 @@ module.exports = class UsPlugin extends Plugin {
     this.addCommand({ id: "little-note", name: "Leave a little note", callback: () => this.littleNote() });
     this.addCommand({ id: "date-idea", name: "Add a date idea", callback: () => this.dateIdea() });
     this.addCommand({ id: "todo", name: "Add a shared to-do", callback: () => this.todo() });
+    this.addCommand({ id: "future-conversation", name: "Add a future conversation", callback: () => this.futureConversation() });
   }
 
   async saveSettings() { await this.saveData(this.settings); }
@@ -140,6 +141,7 @@ module.exports = class UsPlugin extends Plugin {
     add("Leave a little note", "mail", () => this.littleNote());
     add("Add a date idea", "map-pin", () => this.dateIdea());
     add("Add a shared to-do", "check-square", () => this.todo());
+    add("Add a future conversation", "message-circle", () => this.futureConversation());
     menu.showAtMouseEvent(evt);
   }
 
@@ -148,7 +150,9 @@ module.exports = class UsPlugin extends Plugin {
     const name = this.me(); if (!name) return;
     new TextModal(this.app, "What's on your mind?", "Write it how it feels…", true, async (text) => {
       const date = moment().format("DD-MM-YYYY");
-      const path = this.p(`Worries/${date} ${safeName(text)}.md`);
+      const base = `Worries/${date} ${safeName(text)}`;
+      let path = this.p(`${base}.md`);
+      for (let n = 2; this.app.vault.getAbstractFileByPath(path); n++) path = this.p(`${base} ${n}.md`);
       const quoted = text.split("\n").map((l) => `> ${l}`).join("\n");
       const body = [
         "---",
@@ -228,6 +232,29 @@ module.exports = class UsPlugin extends Plugin {
       new Notice("To-do added.");
     }).open();
   }
+
+  /* 5. Future conversations (both must tick to agree) */
+  futureConversation() {
+    const name = this.me(); if (!name) return;
+    const partner = this.settings.partnerName || "Partner";
+    new TextModal(this.app, "What would you like to talk about?", "e.g. Saving for a trip together", false, (topic) => {
+      new TextModal(this.app, "Why does it matter to you?", "One or two lines…", true, async (why) => {
+        const file = await this.getOrCreate(this.p("Future conversations.md"),
+          "# Future conversations 💬\n\n> Nothing here is agreed yet. A topic moves to ✅ Agreed only when both of us tick it.\n\n## 💭 To talk about\n\n## ✅ Agreed\n\n## ⏸ Not now\n");
+        const block = [
+          "",
+          `### ${topic}`,
+          `- Raised by: ${name} · ${moment().format("DD MMM YYYY")}`,
+          `- Why it matters to me: ${why.replace(/\n+/g, " ")}`,
+          `- [ ] ${name} agrees`,
+          `- [ ] ${partner} agrees`,
+          "- [ ] Rather talk in person",
+        ].join("\n");
+        await this.app.vault.process(file, (d) => insertUnderHeading(d, "## 💭 To talk about", block, false));
+        new Notice("Added. It's not agreed until you both tick it.");
+      }).open();
+    }).open();
+  }
 };
 
 /* ---------- settings ---------- */
@@ -242,6 +269,13 @@ class UsSettingTab extends PluginSettingTab {
       .setDesc("Shown on your worries, replies and notes. Each person sets their own.")
       .addText((t) => t.setValue(this.plugin.settings.myName).onChange(async (v) => {
         this.plugin.settings.myName = v.trim();
+        await this.plugin.saveSettings();
+      }));
+    new Setting(containerEl)
+      .setName("Partner's name")
+      .setDesc("Used for the 'agrees' tick boxes in Future conversations.")
+      .addText((t) => t.setValue(this.plugin.settings.partnerName).onChange(async (v) => {
+        this.plugin.settings.partnerName = v.trim() || "Partner";
         await this.plugin.saveSettings();
       }));
     new Setting(containerEl)
