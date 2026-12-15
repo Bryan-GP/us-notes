@@ -1,0 +1,18 @@
+/* Reply blocks under a worry */
+.callout[data-callout="reply"] {
+  --callout-color: 48, 164, 108;
+  --callout-icon: lucide-heart;
+}
+
+/* The worry itself */
+.callout[data-callout="worry"] {
+  --callout-color: 247, 107, 21;
+  --callout-icon: lucide-cloud-rain;
+}
+
+.us-input {
+  width: 100%;
+  font-size: 16px; /* 16px stops iPhone zooming in on the box */
+  line-height: 1.5;
+  margin-bottom: 8px;
+}

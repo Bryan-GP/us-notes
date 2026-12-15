@@ -1,0 +1,9 @@
+{
+  "id": "us-notes",
+  "name": "Us",
+  "version": "0.1.0",
+  "minAppVersion": "1.5.0",
+  "description": "Shared couple notes: worries with replies, date ideas, to-dos and little notes.",
+  "author": "Bryan",
+  "isDesktopOnly": false
+}
