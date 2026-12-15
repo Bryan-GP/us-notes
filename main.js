@@ -133,8 +133,6 @@ module.exports = class UsPlugin extends Plugin {
     cmd("show-todos", "Open the to-do list", () => this.openTodos());
     cmd("future-conversation", "Add a future conversation", () => this.futureConversation());
     cmd("show-talks", "Show future conversations", () => this.showList("talk", ["to talk about", "agreed"]));
-    cmd("agree", "I agree to this conversation", () => this.agree());
-    cmd("status", "Change status of this note", () => this.changeStatus());
   }
 
   async saveSettings() { await this.saveData(this.settings); }
@@ -197,9 +195,6 @@ module.exports = class UsPlugin extends Plugin {
     menu.addSeparator();
     add("Add a future conversation", "message-circle", () => this.futureConversation());
     add("Show future conversations", "messages-square", () => this.showList("talk", ["to talk about", "agreed"]));
-    add("I agree to this conversation", "thumbs-up", () => this.agree());
-    menu.addSeparator();
-    add("Change status of this note", "tag", () => this.changeStatus());
     menu.showAtMouseEvent(evt);
   }
 
@@ -215,15 +210,6 @@ module.exports = class UsPlugin extends Plugin {
       (f) => this.app.workspace.getLeaf(false).openFile(f), `${KINDS[kind].folder}: pick one to open`).open();
   }
 
-  changeStatus() {
-    const file = this.app.workspace.getActiveFile();
-    const kind = this.kindOf(file);
-    if (!kind) { new Notice("Open a worry, date idea or future conversation first."); return; }
-    new PickModal(this.app, KINDS[kind].statuses, (s) => s, async (s) => {
-      await this.app.fileManager.processFrontMatter(file, (fm) => { fm.status = s; fm.updated = stamp(); });
-      new Notice(`Status: ${s}`);
-    }, "New status").open();
-  }
 
   /* 1. Worries */
   newWorry() {
@@ -283,7 +269,7 @@ module.exports = class UsPlugin extends Plugin {
         "",
       ].join("\n");
       await this.newNote("date", text, body);
-      new Notice("Date idea added. Change status to planned or done when it happens.");
+      new Notice("Date idea added.");
     }).open();
   }
 
@@ -322,28 +308,11 @@ module.exports = class UsPlugin extends Plugin {
           "",
         ].join("\n");
         await this.newNote("talk", topic, body);
-        new Notice("Added. It's not agreed until you both tap \"I agree\".");
+        new Notice("Added. It's not agreed until you both agree.");
       }).open();
     }).open();
   }
 
-  async agree() {
-    const name = this.me(); if (!name) return;
-    const file = this.app.workspace.getActiveFile();
-    if (this.kindOf(file) !== "talk") {
-      new Notice("Open a future conversation first.");
-      return;
-    }
-    let agreed = false;
-    await this.app.fileManager.processFrontMatter(file, (fm) => {
-      const list = Array.isArray(fm.agreed_by) ? fm.agreed_by : [];
-      if (!list.includes(name)) list.push(name);
-      fm.agreed_by = list;
-      if (list.length >= 2) { fm.status = "agreed"; agreed = true; }
-      fm.updated = stamp();
-    });
-    new Notice(agreed ? "You both agree. ✅ Marked as agreed." : "Your agreement is saved. Waiting for the other person.");
-  }
 };
 
 /* ---------- settings ---------- */
