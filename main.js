@@ -12,7 +12,7 @@ const DEFAULTS = { myName: "", folder: "Us" };
 /* ---------- small helpers ---------- */
 
 function stamp() {
-  return moment().format("D MMM YYYY, HH:mm");
+  return moment().format("DD MMM YYYY, HH:mm");
 }
 
 function safeName(text) {
@@ -147,7 +147,7 @@ module.exports = class UsPlugin extends Plugin {
   newWorry() {
     const name = this.me(); if (!name) return;
     new TextModal(this.app, "What's on your mind?", "Write it how it feels…", true, async (text) => {
-      const date = moment().format("YYYY-MM-DD HHmm");
+      const date = moment().format("DD-MM-YYYY");
       const path = this.p(`Worries/${date} ${safeName(text)}.md`);
       const quoted = text.split("\n").map((l) => `> ${l}`).join("\n");
       const body = [
