@@ -2,7 +2,8 @@
  * Plain JavaScript, no build step. Works on desktop and iPhone.
  * v0.4: one note per item for Worries/, Date ideas/, Future conversations/.
  * To-dos and little notes stay in one file each (To-dos.md, Little notes.md).
- * v0.7: "Archive this note" moves a worry, date idea or topic into Archive/.
+ * v0.8: tick "concluded" on a worry, date idea or topic → it moves into Archive/.
+ *       Untick it inside Archive/ → it moves back.
  */
 const {
   Plugin, Modal, Setting, Notice, PluginSettingTab, TFile, TFolder, Menu,
@@ -128,6 +129,11 @@ module.exports = class UsPlugin extends Plugin {
 
     this.addRibbonIcon("heart", "Us", (evt) => this.showMenu(evt));
 
+    // "concluded" shows as a tick box in each note's properties.
+    try { this.app.metadataTypeManager?.setType?.("concluded", "checkbox"); } catch (e) { /* older Obsidian */ }
+    this.moving = new Set();
+    this.registerEvent(this.app.metadataCache.on("changed", (file, _data, cache) => this.onConcluded(file, cache)));
+
     const cmd = (id, name, fn) => this.addCommand({ id, name, callback: fn });
     cmd("new-worry", "New worry", () => this.newWorry());
     cmd("reply", "Reply to this worry", () => this.reply());
@@ -139,7 +145,6 @@ module.exports = class UsPlugin extends Plugin {
     cmd("show-todos", "Open the to-do list", () => this.openTodos());
     cmd("future-conversation", "Add a future conversation", () => this.futureConversation());
     cmd("show-talks", "Show future conversations", () => this.showList("talk", ["to talk about", "agreed"]));
-    cmd("archive", "Archive this note", () => this.archive());
   }
 
   async saveSettings() { await this.saveData(this.settings); }
@@ -189,21 +194,32 @@ module.exports = class UsPlugin extends Plugin {
     }
   }
 
-  /* Move a worry, date idea or future conversation into Archive/<its folder>/.
-   * Nothing is deleted: drag it back out to restore it. */
-  async archive() {
-    const file = this.app.workspace.getActiveFile();
-    const kind = this.kindOf(file);
-    if (!kind) { new Notice("Open a worry, date idea or future conversation first, then archive it."); return; }
-    const dest = this.p(`Archive/${KINDS[kind].folder}`);
-    await this.ensureFolderDeep(dest);
-    let target = normalizePath(`${dest}/${file.name}`);
-    for (let n = 2; this.app.vault.getAbstractFileByPath(target); n++) {
-      target = normalizePath(`${dest}/${file.basename} ${n}.md`);
+  /* "concluded" tick box: ticked in a normal folder → move to Archive/<folder>/.
+   * Unticked inside Archive/ → move back. Nothing is ever deleted. */
+  async onConcluded(file, cache) {
+    if (!(file instanceof TFile) || this.moving.has(file.path)) return;
+    const fm = cache?.frontmatter;
+    if (!fm || typeof fm.concluded !== "boolean") return;
+    for (const [k, v] of Object.entries(KINDS)) {
+      const live = this.p(v.folder);
+      const arch = this.p(`Archive/${v.folder}`);
+      let dest = null;
+      if (fm.concluded && file.path.startsWith(live + "/")) dest = arch;
+      else if (!fm.concluded && file.path.startsWith(arch + "/")) dest = live;
+      if (!dest) continue;
+      const target = normalizePath(`${dest}/${file.name}`);
+      // Already there (e.g. the other phone moved it first): leave it, so no duplicates.
+      if (this.app.vault.getAbstractFileByPath(target)) return;
+      this.moving.add(file.path);
+      try {
+        await this.ensureFolderDeep(dest);
+        await this.app.fileManager.renameFile(file, target);
+        new Notice(fm.concluded ? "Concluded. 📦 Moved to the Archive." : "Brought back from the Archive.");
+      } finally {
+        this.moving.delete(file.path);
+      }
+      return;
     }
-    await this.app.fileManager.processFrontMatter(file, (fm) => { fm.archived = stamp(); });
-    await this.app.fileManager.renameFile(file, target);
-    new Notice("Archived. 📦 It's in the Archive folder if you need it again.");
   }
 
   async getOrCreate(path, initial) {
@@ -242,8 +258,6 @@ module.exports = class UsPlugin extends Plugin {
     menu.addSeparator();
     add("Add a future conversation", "message-circle", () => this.futureConversation());
     add("Show future conversations", "messages-square", () => this.showList("talk", ["to talk about", "agreed"]));
-    menu.addSeparator();
-    add("Archive this note", "archive", () => this.archive());
     menu.showAtMouseEvent(evt);
   }
 
@@ -265,7 +279,7 @@ module.exports = class UsPlugin extends Plugin {
     const name = this.me(); if (!name) return;
     new TextModal(this.app, "What's on your mind?", "Write it how it feels…", true, async (text) => {
       const body = [
-        yaml({ type: "worry", author: name, status: "open", created: stamp() }),
+        yaml({ type: "worry", author: name, status: "open", created: stamp(), concluded: false }),
         `> [!worry] ${name} · ${stamp()}`,
         quote(text),
         "",
@@ -311,7 +325,7 @@ module.exports = class UsPlugin extends Plugin {
     const name = this.me(); if (!name) return;
     new TextModal(this.app, "Add a date idea", "e.g. Sky Garden at sunset", false, async (text) => {
       const body = [
-        yaml({ type: "date-idea", status: "idea", added_by: name, created: stamp(), when: "" }),
+        yaml({ type: "date-idea", status: "idea", added_by: name, created: stamp(), when: "", concluded: false }),
         `# ${text}`,
         "",
         "## Notes",
@@ -347,7 +361,7 @@ module.exports = class UsPlugin extends Plugin {
     new TextModal(this.app, "What would you like to talk about?", "e.g. Saving for a trip together", false, (topic) => {
       new TextModal(this.app, "Why does it matter to you?", "One or two lines…", true, async (why) => {
         const body = [
-          yaml({ type: "future-conversation", status: "to talk about", raised_by: name, created: stamp(), agreed_by: [], talk_in_person: false }),
+          yaml({ type: "future-conversation", status: "to talk about", raised_by: name, created: stamp(), agreed_by: [], talk_in_person: false, concluded: false }),
           `# ${topic}`,
           "",
           `## Why it matters to ${name}`,
