@@ -3,6 +3,7 @@
  * v0.4: one note per item for Worries/, Date ideas/, Future conversations/.
  * To-dos and little notes stay in one file each (To-dos.md, Little notes.md).
  * v0.8: tick "concluded" on a worry, date idea or topic → it moves into Archive/.
+ * v0.9: Archive/ lives at the top of the vault, next to the shared folder.
  *       Untick it inside Archive/ → it moves back.
  */
 const {
@@ -202,7 +203,7 @@ module.exports = class UsPlugin extends Plugin {
     if (!fm || typeof fm.concluded !== "boolean") return;
     for (const [k, v] of Object.entries(KINDS)) {
       const live = this.p(v.folder);
-      const arch = this.p(`Archive/${v.folder}`);
+      const arch = this.real(`Archive/${v.folder}`); // Archive sits next to the shared folder, at the vault's top level
       let dest = null;
       if (fm.concluded && file.path.startsWith(live + "/")) dest = arch;
       else if (!fm.concluded && file.path.startsWith(arch + "/")) dest = live;
