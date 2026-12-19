@@ -2,6 +2,7 @@
  * Plain JavaScript, no build step. Works on desktop and iPhone.
  * v0.4: one note per item for Worries/, Date ideas/, Future conversations/.
  * To-dos and little notes stay in one file each (To-dos.md, Little notes.md).
+ * v0.7: "Archive this note" moves a worry, date idea or topic into Archive/.
  */
 const {
   Plugin, Modal, Setting, Notice, PluginSettingTab, TFile, TFolder, Menu,
@@ -138,6 +139,7 @@ module.exports = class UsPlugin extends Plugin {
     cmd("show-todos", "Open the to-do list", () => this.openTodos());
     cmd("future-conversation", "Add a future conversation", () => this.futureConversation());
     cmd("show-talks", "Show future conversations", () => this.showList("talk", ["to talk about", "agreed"]));
+    cmd("archive", "Archive this note", () => this.archive());
   }
 
   async saveSettings() { await this.saveData(this.settings); }
@@ -179,6 +181,31 @@ module.exports = class UsPlugin extends Plugin {
     if (!this.app.vault.getAbstractFileByPath(path)) await this.app.vault.createFolder(path);
   }
 
+  async ensureFolderDeep(path) {
+    let acc = "";
+    for (const part of path.split("/")) {
+      acc = acc ? `${acc}/${part}` : part;
+      if (!this.app.vault.getAbstractFileByPath(acc)) await this.app.vault.createFolder(acc);
+    }
+  }
+
+  /* Move a worry, date idea or future conversation into Archive/<its folder>/.
+   * Nothing is deleted: drag it back out to restore it. */
+  async archive() {
+    const file = this.app.workspace.getActiveFile();
+    const kind = this.kindOf(file);
+    if (!kind) { new Notice("Open a worry, date idea or future conversation first, then archive it."); return; }
+    const dest = this.p(`Archive/${KINDS[kind].folder}`);
+    await this.ensureFolderDeep(dest);
+    let target = normalizePath(`${dest}/${file.name}`);
+    for (let n = 2; this.app.vault.getAbstractFileByPath(target); n++) {
+      target = normalizePath(`${dest}/${file.basename} ${n}.md`);
+    }
+    await this.app.fileManager.processFrontMatter(file, (fm) => { fm.archived = stamp(); });
+    await this.app.fileManager.renameFile(file, target);
+    new Notice("Archived. 📦 It's in the Archive folder if you need it again.");
+  }
+
   async getOrCreate(path, initial) {
     const found = this.app.vault.getAbstractFileByPath(path);
     if (found instanceof TFile) return found;
@@ -215,6 +242,8 @@ module.exports = class UsPlugin extends Plugin {
     menu.addSeparator();
     add("Add a future conversation", "message-circle", () => this.futureConversation());
     add("Show future conversations", "messages-square", () => this.showList("talk", ["to talk about", "agreed"]));
+    menu.addSeparator();
+    add("Archive this note", "archive", () => this.archive());
     menu.showAtMouseEvent(evt);
   }
 
