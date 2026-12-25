@@ -5,14 +5,15 @@
  * v0.8: tick "concluded" on a worry, date idea or topic → it moves into Archive/.
  * v0.9: Archive/ lives at the top of the vault, next to the shared folder.
  * v0.10: "Open heart menu" command, for the phone toolbar when the ribbon is hidden.
+ * v0.11: floating ❤️ button on phones: one tap opens the heart menu.
  *       Untick it inside Archive/ → it moves back.
  */
 const {
-  Plugin, Modal, Setting, Notice, PluginSettingTab, TFile, TFolder, Menu,
+  Plugin, Modal, Setting, Notice, PluginSettingTab, TFile, TFolder, Menu, Platform,
   FuzzySuggestModal, normalizePath, moment,
 } = require("obsidian");
 
-const DEFAULTS = { myName: "", partnerName: "Partner", folder: "Us" };
+const DEFAULTS = { myName: "", partnerName: "Partner", folder: "Us", floatingHeart: true };
 
 /* Each kind of item: its folder and the statuses it can have (first = new). */
 const KINDS = {
@@ -139,6 +140,7 @@ module.exports = class UsPlugin extends Plugin {
     const cmd = (id, name, fn) => this.addCommand({ id, name, icon: "heart", callback: fn });
     // Opens the heart menu without the ribbon (pin it to the phone toolbar or swipe-down action).
     cmd("open-menu", "Open heart menu", () => this.showMenu(null));
+    this.app.workspace.onLayoutReady(() => this.updateFloatingHeart());
     cmd("new-worry", "New worry", () => this.newWorry());
     cmd("reply", "Reply to this worry", () => this.reply());
     cmd("open-worries", "Show open worries", () => this.showList("worry", ["open"]));
@@ -152,6 +154,19 @@ module.exports = class UsPlugin extends Plugin {
   }
 
   async saveSettings() { await this.saveData(this.settings); }
+
+  /* Floating heart button (phones only): always on screen, one tap opens the menu. */
+  updateFloatingHeart() {
+    if (this.fab) { this.fab.remove(); this.fab = null; }
+    if (!Platform.isMobile || !this.settings.floatingHeart) return;
+    const btn = document.body.createEl("button", { cls: "us-fab", text: "❤️", attr: { "aria-label": "Us" } });
+    btn.addEventListener("click", (evt) => this.showMenu(evt));
+    this.fab = btn;
+  }
+
+  onunload() {
+    if (this.fab) this.fab.remove();
+  }
 
   /* paths and names */
   p(sub) { return this.real(`${this.settings.folder}/${sub}`); }
@@ -403,6 +418,14 @@ class UsSettingTab extends PluginSettingTab {
       .addText((t) => t.setValue(this.plugin.settings.partnerName).onChange(async (v) => {
         this.plugin.settings.partnerName = v.trim() || "Partner";
         await this.plugin.saveSettings();
+      }));
+    new Setting(containerEl)
+      .setName("Floating heart button")
+      .setDesc("Phones only: a ❤️ button on screen that opens the heart menu.")
+      .addToggle((t) => t.setValue(this.plugin.settings.floatingHeart).onChange(async (v) => {
+        this.plugin.settings.floatingHeart = v;
+        await this.plugin.saveSettings();
+        this.plugin.updateFloatingHeart();
       }));
     new Setting(containerEl)
       .setName("Shared folder")
