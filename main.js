@@ -4,6 +4,7 @@
  * To-dos and little notes stay in one file each (To-dos.md, Little notes.md).
  * v0.8: tick "concluded" on a worry, date idea or topic → it moves into Archive/.
  * v0.9: Archive/ lives at the top of the vault, next to the shared folder.
+ * v0.10: "Open heart menu" command, for the phone toolbar when the ribbon is hidden.
  *       Untick it inside Archive/ → it moves back.
  */
 const {
@@ -135,7 +136,9 @@ module.exports = class UsPlugin extends Plugin {
     this.moving = new Set();
     this.registerEvent(this.app.metadataCache.on("changed", (file, _data, cache) => this.onConcluded(file, cache)));
 
-    const cmd = (id, name, fn) => this.addCommand({ id, name, callback: fn });
+    const cmd = (id, name, fn) => this.addCommand({ id, name, icon: "heart", callback: fn });
+    // Opens the heart menu without the ribbon (pin it to the phone toolbar or swipe-down action).
+    cmd("open-menu", "Open heart menu", () => this.showMenu(null));
     cmd("new-worry", "New worry", () => this.newWorry());
     cmd("reply", "Reply to this worry", () => this.reply());
     cmd("open-worries", "Show open worries", () => this.showList("worry", ["open"]));
@@ -259,7 +262,8 @@ module.exports = class UsPlugin extends Plugin {
     menu.addSeparator();
     add("Add a future conversation", "message-circle", () => this.futureConversation());
     add("Show future conversations", "messages-square", () => this.showList("talk", ["to talk about", "agreed"]));
-    menu.showAtMouseEvent(evt);
+    if (evt) menu.showAtMouseEvent(evt);
+    else menu.showAtPosition({ x: Math.round(window.innerWidth / 2), y: Math.round(window.innerHeight / 3) });
   }
 
   /* A list of notes of one kind, filtered by status. */
