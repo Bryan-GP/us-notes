@@ -57,7 +57,7 @@ async function device(name, files = {}) {
   const on = {}, listen = (group) => (type, fn) => { (on[group + type] ||= []).push(fn); };
   const fire = (type, ...args) => (on[type] || []).forEach((fn) => fn(...args));
   const store = {}, texts = new Map(), nodes = new Map();
-  const view = Object.assign(new MarkdownView(), { containerEl: { contains: (t) => t === "note", querySelector: () => null } });
+  const view = Object.assign(new MarkdownView(), { containerEl: { contains: (t) => t === "note", querySelector: () => null }, save: async () => { if (app.unsaved) { const text = app.unsaved; app.unsaved = null; await write(app.active, text); } } });
   const folder = (path) => { const f = new TFolder(path); Object.defineProperty(f, "children", { get: () => kids(path) }); return f; };
   const kids = (path) => {
     const pre = path ? path + "/" : "", names = new Set();
@@ -74,13 +74,21 @@ async function device(name, files = {}) {
     return f;
   };
   const app = {
-    data: { myName: name, partnerName: "Partner" }, dom: {}, active: null,
+    data: { myName: name, partnerName: "Partner" }, dom: {}, active: null, unsaved: null,
     loadLocalStorage: (k) => (k in store ? JSON.parse(store[k]) : null),
     saveLocalStorage: (k, v) => { store[k] = JSON.stringify(v); },
-    fileManager: { renameFile: async () => {} },
+    fileManager: {
+      renameFile: async () => {},
+      processFrontMatter: async (f, fn) => {
+        const text = texts.get(f.path), fm = frontmatter(text);
+        fn(fm);
+        const lines = Object.entries(fm).map(([k, v]) => `${k}: ${JSON.stringify(v)}`);
+        await write(f.path, `---\n${lines.join("\n")}\n---${text.replace(/^---\n[\s\S]*?\n---/, "")}`);
+      },
+    },
     metadataCache: { on: listen("m:"), getFileCache: (f) => ({ frontmatter: frontmatter(texts.get(f.path) || "") }) },
     workspace: {
-      on: listen("w:"), onLayoutReady: () => {}, iterateAllLeaves: () => {},
+      on: listen("w:"), onLayoutReady: () => {}, iterateAllLeaves: (fn) => { view.file = nodes.get(app.active); fn({ view }); },
       getActiveFile: () => nodes.get(app.active) || null, getActiveViewOfType: () => view,
     },
     vault: {
@@ -93,7 +101,7 @@ async function device(name, files = {}) {
   for (const [p, t] of Object.entries(files)) await write(p, t);
   const d = {
     app, texts, write, plugin: null,
-    async start() { d.plugin = new UsPlugin(app); await d.plugin.onload(); await d.plugin.startMarkers(); return d; },
+    async start() { d.plugin = new UsPlugin(app); d.plugin.drawBanner = () => {}; /* needs a real page */ await d.plugin.onload(); await d.plugin.startMarkers(); return d; },
     async restart() { for (const k of Object.keys(on)) delete on[k]; app.active = null; return d.start(); },
     async open(p) { app.dom.pointerdown({ target: "file list" }); app.active = p; fire("w:file-open"); await wait(8000); },
     async type(p, t) { app.dom.keydown({ target: "note", key: "x" }); await wait(2000); await write(p, t); await wait(8000); },
@@ -242,4 +250,72 @@ test("your partner's update keeps their colour after you look, even without thei
   await alex.open(A);
   assert.deepEqual(alex.labels(), []);
   assert.equal(alex.who(A), "them");
+});
+
+test("replying in the note and ticking passes the turn back and forth", async () => {
+  const alex = await device("Alex", { [W]: worry("open") }), sam = await device("Sam", { [W]: worry("open") });
+  await sync(alex, sam); await sync(sam, alex);
+  const file = (d) => d.app.vault.getAbstractFileByPath(W);
+  assert.equal(alex.turn(W).mine, true);
+  await alex.open(W);
+  await alex.type(W, worry("open", "\nTyped straight into the note.\n"));
+  assert.equal(alex.turn(W).mine, true); // typing alone does not count as a finished reply
+  await alex.plugin.setReplied(file(alex), true);
+  assert.deepEqual(alex.turn(W), { mine: false, why: "Alex has replied", ticked: true });
+  assert.match(alex.texts.get(W), /status: "answered"[\s\S]*Typed straight into the note/);
+  assert.deepEqual(alex.labels(), []);
+  await sync(alex, sam);
+  assert.deepEqual(sam.turn(W), { mine: true, why: "Alex has replied", ticked: false });
+  await sam.plugin.setReplied(file(sam), true);
+  await sync(sam, alex);
+  assert.equal(alex.why(), "Sam has replied");
+  await alex.plugin.setReplied(file(alex), true);
+  await alex.plugin.setReplied(file(alex), false); // ticked by mistake
+  assert.equal(alex.turn(W).mine, true);
+});
+
+test("the tick uses the name your partner set on their own device", async () => {
+  const alex = await device("Alex", { [W]: worry("open") }), sam = await device("Sam", { [W]: worry("open") });
+  await sam.open(W); await sam.type(W, worry("open", "x"));
+  await sync(sam, alex);
+  await alex.plugin.setReplied(alex.app.vault.getAbstractFileByPath(W), true);
+  assert.match(alex.texts.get(W), /reply_from: "Sam"/); // the setting on Alex's device says "Partner"
+});
+
+test("nobody's turn hides the marker, and an ask shows its reason", async () => {
+  const note = (extra) => `---\nadded_by: "Alex"\n${extra}\n---\n# x`;
+  const alex = await device("Alex", { [A]: note('reply_asked_by: "Sam"\nreply_why: "Saturday?"\nreply_from: "Alex"') });
+  assert.equal(alex.why(), "Sam asked: Saturday?");
+  await alex.write(A, note('reply_asked_by: "Sam"\nreply_why: "Saturday?"\nreply_from: "Nobody"'));
+  assert.equal(alex.turn(A), null);
+});
+
+test("choosing whose turn it is, in the note", async () => {
+  const alex = await device("Alex", { [W]: worry("open") }), sam = await device("Sam", { [W]: worry("open") });
+  const file = alex.app.vault.getAbstractFileByPath(W);
+  await alex.plugin.setTurn(file, "Sam");
+  await sync(alex, sam);
+  assert.deepEqual([alex.turn(W).mine, sam.turn(W).mine], [false, true]);
+  await alex.plugin.setTurn(file, "Nobody");
+  await sync(alex, sam);
+  assert.deepEqual([alex.turn(W), sam.turn(W)], [null, null]);
+});
+
+test("the tick still works when the two devices spell a name differently", async () => {
+  const note = `---\nadded_by: "Alex"\n---\n# x`;
+  const alex = await device("Alex", { [A]: note }), sam = await device("Sam", { [A]: note });
+  await alex.plugin.setReplied(alex.app.vault.getAbstractFileByPath(A), true); // knows them only as "Partner"
+  await sam.write(A, alex.texts.get(A));
+  assert.equal(sam.turn(A).mine, true);
+  assert.equal(alex.turn(A).mine, false);
+});
+
+test("ticking straight after typing keeps the text that was not saved yet", async () => {
+  const alex = await device("Alex", { [W]: worry("open") });
+  await alex.open(W);
+  alex.app.dom.keydown({ target: "note", key: "x" });
+  alex.app.unsaved = worry("open", "\nJust typed.\n");
+  await alex.plugin.setReplied(alex.app.vault.getAbstractFileByPath(W), true);
+  assert.match(alex.texts.get(W), /reply_from: "Sam"[\s\S]*Just typed\./);
+  assert.deepEqual(alex.labels(), []);
 });
