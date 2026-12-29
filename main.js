@@ -10,6 +10,9 @@
  * v0.12: markers. A note's title takes the colour of whoever updated it last.
  *       "New" / "Updated" until you have looked at it. "Reply" when it is your
  *       turn and "Waiting" when it is your partner's, both with the reason.
+ * v0.13: write your reply in the note, then tick "<your name> has replied" in
+ *       the bar at the top. It becomes the other person's turn. The bar can
+ *       also set whose turn it is.
  */
 const {
   Plugin, Modal, Setting, Notice, PluginSettingTab, TFile, TFolder, Menu, Platform,
@@ -99,9 +102,22 @@ function fingerprint(text) {
   return (4294967296 * (2097151 & b) + (a >>> 0)).toString(36);
 }
 
+const NOBODY = "Nobody";
+
 /* Whose turn it is to reply, and why: { mine, why }, or null if nobody's. */
 function replyTurn(kind, fm, text, me, partner) {
   if (!kind || !me || fm.concluded === true) return null;
+  // Set by the bar at the top of the note, or by hand in its properties.
+  if (fm.reply_from) {
+    if (same(fm.reply_from, NOBODY)) return null;
+    // If this device spells your partner's name differently, go by who acted last.
+    const actor = fm.replied_by || fm.reply_asked_by;
+    const known = same(fm.reply_from, me) || same(fm.reply_from, partner);
+    const mine = known || !actor ? same(fm.reply_from, me) : !same(actor, me);
+    if (fm.replied_by) return { mine, why: `${fm.replied_by} has replied`, ticked: !mine && same(fm.replied_by, me) };
+    const asked = fm.reply_asked_by && !same(fm.reply_asked_by, fm.reply_from) && fm.reply_why;
+    return { mine, why: asked ? `${mine ? fm.reply_asked_by : "You"} asked: ${fm.reply_why}` : `it is ${mine ? "your" : `${fm.reply_from}'s`} turn` };
+  }
   if (fm.reply_asked_by) {
     const mine = !same(fm.reply_asked_by, me);
     const who = mine ? fm.reply_asked_by : "You";
@@ -244,7 +260,7 @@ module.exports = class UsPlugin extends Plugin {
    * last wrote yourself, and the text you know your partner wrote. */
 
   async startMarkers() {
-    this.notes = new Map();     // path → { hash, turn, named, changedAt }
+    this.notes = new Map();     // path → { hash, item, turn, named, changedAt }
     this.otherSeen = new Map(); // seen file path → { name, seen }, from other devices
     this.lastTouch = 0;         // last tap or key press inside the open note
     this.lastInput = 0;         // last tap or key press anywhere
@@ -326,7 +342,8 @@ module.exports = class UsPlugin extends Plugin {
     const hash = fingerprint(text);
     this.notes.set(file.path, {
       hash,
-      turn: replyTurn(this.kindOf(file), this.fm(file), text, this.settings.myName, this.settings.partnerName),
+      item: !!this.kindOf(file) && this.fm(file).concluded !== true, // can have a turn
+      turn: replyTurn(this.kindOf(file), this.fm(file), text, this.settings.myName, this.partner()),
       named: namedWriter(this.fm(file), text),
       changedAt: old && old.hash === hash ? old.changedAt : (this.markersReady ? Date.now() : 0),
     });
@@ -479,7 +496,13 @@ module.exports = class UsPlugin extends Plugin {
    * has nothing unseen after. If it did, the marker stays. */
   async ownWrite(file, write) {
     const news = write && this.newsFor(file.path); // no `write`: you have just created the note
-    if (write) await write();
+    if (write) {
+      // Save what was just typed first, so ticking straight after typing cannot lose it.
+      const views = [];
+      this.app.workspace.iterateAllLeaves((leaf) => { if (leaf.view instanceof MarkdownView && leaf.view.file?.path === file.path) views.push(leaf.view); });
+      for (const view of views) await view.save();
+      await write();
+    }
     if (!this.markersReady || !this.isTracked(file)) return;
     this.readNote(file, await this.app.vault.read(file));
     this.wroteOwn(file.path, !news);
@@ -554,20 +577,79 @@ module.exports = class UsPlugin extends Plugin {
     });
   }
 
-  /* The line at the top of an open note: whose turn it is, and why. */
+  /* The bar at the top of an open note: whose turn it is and why, the tick, and
+   * a list to choose whose turn it is. */
   drawBanner(view) {
     const file = view.file;
-    const turn = (file && this.notes.get(file.path)?.turn) || null;
-    const key = turn ? `${file.path}|${turn.mine}|${turn.why}` : "";
+    const note = (file && this.settings.myName && this.notes.get(file.path)) || null;
+    const name = this.settings.myName;
+    const partner = this.partner();
+    const turn = note?.turn || null;
+    const key = note?.item ? JSON.stringify([file.path, name, partner, turn]) : "";
     const old = view.containerEl.querySelector(".us-banner");
     if ((old?.dataset.key || "") === key) return;
     old?.remove();
-    if (!turn) return;
-    const bar = view.containerEl.createDiv({ cls: `us-banner ${turn.mine ? "us-mine" : "us-theirs"}` });
+    if (!key) return;
+    const bar = view.containerEl.createDiv({ cls: `us-banner ${turn ? (turn.mine ? "us-mine" : "us-theirs") : ""}` });
     bar.dataset.key = key;
-    bar.createSpan({ text: `${turn.mine ? "Your turn to reply" : `Waiting for ${this.settings.partnerName}`}: ${turn.why}` });
-    if (turn.mine) bar.createEl("button", { text: "Reply" }).addEventListener("click", () => this.reply(file));
+    let text = "Nobody needs to reply";
+    if (turn) text = turn.mine ? `Your turn to reply: ${turn.why}` : `Waiting for ${partner}${turn.ticked ? "" : `: ${turn.why}`}`;
+    bar.createSpan({ text });
+    const save = async (write) => {
+      try { await write(); }
+      catch (e) {
+        console.error("Us: could not save whose turn it is", e);
+        new Notice("Us: that did not save. Try again.");
+        bar.dataset.key = "stale"; // draw the bar again as it was
+        this.drawBanner(view);
+      }
+    };
+    if (!turn || turn.mine || turn.ticked) {
+      const label = bar.createEl("label");
+      const box = label.createEl("input", { type: "checkbox" });
+      box.checked = !!turn?.ticked;
+      label.createSpan({ text: `${name} has replied` });
+      box.addEventListener("change", () => save(() => this.setReplied(file, box.checked)));
+    }
+    const label = bar.createEl("label", { text: "Turn" });
+    const list = label.createEl("select", { cls: "dropdown" });
+    for (const who of [name, partner, NOBODY]) list.createEl("option", { text: who, value: who });
+    list.value = turn ? (turn.mine ? name : partner) : NOBODY;
+    list.addEventListener("change", () => save(() => this.setTurn(file, list.value)));
     view.containerEl.insertBefore(bar, view.contentEl);
+  }
+
+  /* Your partner's name as they typed it on their own device: from their seen
+   * file, else from a note they wrote, else from your settings. */
+  partner() {
+    const me = this.settings.myName;
+    for (const d of this.otherSeen?.values() || []) if (d.name && !same(d.name, me)) return d.name;
+    for (const n of this.notes?.values() || []) if (n.named && !same(n.named, me)) return n.named;
+    return this.settings.partnerName;
+  }
+
+  /* Ticked: you have replied, so it is your partner's turn. Unticked: yours again. */
+  async setReplied(file, replied) {
+    const name = this.me(); if (!name) return;
+    await this.ownWrite(file, () => this.app.fileManager.processFrontMatter(file, (fm) => this.turnOver(file, fm, replied)));
+  }
+  turnOver(file, fm, replied) {
+    const name = this.settings.myName;
+    fm.reply_from = replied ? this.partner() : name;
+    if (replied) fm.replied_by = name;
+    else delete fm.replied_by;
+    if (this.kindOf(file) === "worry" && !same(fm.author, name)) fm.status = replied ? "answered" : "open";
+  }
+
+  /* Choose who should reply next: a name, or NOBODY. */
+  async setTurn(file, who) {
+    await this.ownWrite(file, () => this.app.fileManager.processFrontMatter(file, (fm) => {
+      fm.reply_from = who;
+      delete fm.replied_by;
+      // An old question no longer explains whose turn it is.
+      delete fm.reply_asked_by;
+      delete fm.reply_why;
+    }));
   }
 
   /* Ask your partner for a reply on any worry, date idea or conversation. */
@@ -578,15 +660,16 @@ module.exports = class UsPlugin extends Plugin {
       new Notice("Open a worry, date idea or future conversation first.");
       return;
     }
-    const asked = this.fm(file).reply_asked_by;
-    if (asked && !same(asked, name)) {
-      new Notice(`${asked} is waiting for your reply on this note. Reply first, then ask.`);
+    if (this.notes?.get(file.path)?.turn?.mine) {
+      new Notice(`It is your turn on this note. Reply and tick "${name} has replied" first, then ask.`);
       return;
     }
     new TextModal(this.app, `What do you need from ${this.settings.partnerName}?`, "e.g. Does Saturday work for you?", false, async (why) => {
       await this.ownWrite(file, () => this.app.fileManager.processFrontMatter(file, (fm) => {
         fm.reply_asked_by = name;
         fm.reply_why = why;
+        fm.reply_from = this.partner();
+        delete fm.replied_by;
       }));
       new Notice(`${this.settings.partnerName} will see "Reply" on this note after the next sync.`);
     }).open();
@@ -692,7 +775,6 @@ module.exports = class UsPlugin extends Plugin {
     const waiting = this.inbox().length;
     add(waiting ? `What's new (${waiting})` : "What's new", "bell", () => this.showInbox());
     if (this.kindOf(this.app.workspace.getActiveFile())) {
-      add("Reply to this note", "reply", () => this.reply());
       add("Ask for a reply on this note", "help-circle", () => this.askForReply());
     }
     menu.addSeparator();
@@ -744,11 +826,10 @@ module.exports = class UsPlugin extends Plugin {
   }
 
   /* Reply on a worry, date idea or future conversation. */
-  reply(target) {
+  reply() {
     const name = this.me(); if (!name) return;
-    const file = target || this.app.workspace.getActiveFile();
-    const kind = this.kindOf(file);
-    if (!kind) {
+    const file = this.app.workspace.getActiveFile();
+    if (!this.kindOf(file)) {
       new Notice("Open a worry, date idea or future conversation first, then reply.");
       return;
     }
@@ -757,11 +838,7 @@ module.exports = class UsPlugin extends Plugin {
       await this.ownWrite(file, async () => {
         await this.app.vault.process(file, (data) => insertUnderHeading(data, "## Replies", `\n${block}\n`, false));
         await this.app.fileManager.processFrontMatter(file, (fm) => {
-          if (kind === "worry" && !same(fm.author, name)) fm.status = "answered";
-          if (fm.reply_asked_by && !same(fm.reply_asked_by, name)) {
-            delete fm.reply_asked_by;
-            delete fm.reply_why;
-          }
+          this.turnOver(file, fm, true);
           fm.updated = stamp();
         });
       });
