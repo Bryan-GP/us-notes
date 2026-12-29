@@ -1,0 +1,211 @@
+/* Two people, three devices, made-up notes. Run: node --test tests/markers.test.js
+ * A small stand-in for Obsidian: each device has its own vault, and sync()
+ * copies files from one to another the way a sync plugin would. */
+const test = require("node:test");
+const assert = require("node:assert");
+const Module = require("node:module");
+
+let now = 1_000_000;
+Date.now = () => now;
+const timers = new Map();
+let timerId = 0;
+
+class TFile { constructor(path) { this.path = path; } get name() { return this.path.split("/").pop(); } get extension() { return this.name.split(".").pop(); } }
+class TFolder { constructor(path) { this.path = path; } }
+class MarkdownView {}
+class Plugin {
+  constructor(app) { this.app = app; }
+  async loadData() { return this.app.data; }
+  async saveData() {}
+  addSettingTab() {} addRibbonIcon() {} addCommand() {} registerEvent() {}
+  registerDomEvent(_el, type, fn) { this.app.dom[type] = fn; }
+}
+class FuzzySuggestModal { setPlaceholder() {} open() {} }
+const obsidian = {
+  Plugin, TFile, TFolder, MarkdownView, FuzzySuggestModal, Modal: class {}, Setting: class {}, Menu: class {},
+  PluginSettingTab: class {}, Notice: class {}, Platform: { isMobile: false },
+  normalizePath: (p) => p, moment: () => ({ format: () => "01 Jan 2026, 12:00" }),
+};
+const load = Module._load;
+Module._load = (id, ...rest) => (id === "obsidian" ? obsidian : load(id, ...rest));
+global.window = {
+  setTimeout: (fn, ms) => { timers.set(++timerId, { fn, at: now + ms }); return timerId; },
+  clearTimeout: (id) => timers.delete(id),
+};
+global.document = { hidden: false, head: { createEl: () => ({ remove() {} }) }, querySelectorAll: () => [] };
+const UsPlugin = require("../main.js");
+
+const settle = async () => { for (let i = 0; i < 20; i++) await new Promise(setImmediate); };
+async function wait(ms) {
+  await settle();
+  const end = now + ms;
+  for (;;) {
+    const due = [...timers].filter(([, t]) => t.at <= end).sort((a, b) => a[1].at - b[1].at)[0];
+    if (!due) break;
+    timers.delete(due[0]); now = due[1].at; due[1].fn(); await settle();
+  }
+  now = end;
+}
+
+function frontmatter(text) {
+  const m = /^---\n([\s\S]*?)\n---/.exec(text);
+  if (!m) return {};
+  return Object.fromEntries(m[1].split("\n").map((l) => { const i = l.indexOf(": "); return [l.slice(0, i), JSON.parse(l.slice(i + 2))]; }));
+}
+
+async function device(name, files = {}) {
+  const on = {}, listen = (group) => (type, fn) => { (on[group + type] ||= []).push(fn); };
+  const fire = (type, ...args) => (on[type] || []).forEach((fn) => fn(...args));
+  const store = {}, texts = new Map(), nodes = new Map();
+  const view = Object.assign(new MarkdownView(), { containerEl: { contains: (t) => t === "note", querySelector: () => null } });
+  const folder = (path) => { const f = new TFolder(path); Object.defineProperty(f, "children", { get: () => kids(path) }); return f; };
+  const kids = (path) => {
+    const pre = path ? path + "/" : "", names = new Set();
+    for (const p of texts.keys()) if (p.startsWith(pre)) names.add(p.slice(pre.length).split("/")[0]);
+    return [...names].map((n) => nodes.get(pre + n) || Object.assign(folder(pre + n), { name: n }));
+  };
+  const write = async (path, text) => {
+    const isNew = !texts.has(path);
+    texts.set(path, text);
+    if (isNew) nodes.set(path, new TFile(path));
+    const f = nodes.get(path);
+    fire(isNew ? "v:create" : "v:modify", f);
+    if (f.extension === "md") fire("m:changed", f, text, { frontmatter: frontmatter(text) });
+    return f;
+  };
+  const app = {
+    data: { myName: name, partnerName: "Partner" }, dom: {}, active: null,
+    loadLocalStorage: (k) => (k in store ? JSON.parse(store[k]) : null),
+    saveLocalStorage: (k, v) => { store[k] = JSON.stringify(v); },
+    fileManager: { renameFile: async () => {} },
+    metadataCache: { on: listen("m:"), getFileCache: (f) => ({ frontmatter: frontmatter(texts.get(f.path) || "") }) },
+    workspace: {
+      on: listen("w:"), onLayoutReady: () => {}, iterateAllLeaves: () => {},
+      getActiveFile: () => nodes.get(app.active) || null, getActiveViewOfType: () => view,
+    },
+    vault: {
+      on: listen("v:"), getRoot: () => folder(""), getFiles: () => [...nodes.values()],
+      getAbstractFileByPath: (p) => nodes.get(p) || ([...texts.keys()].some((k) => k.startsWith(p + "/")) ? folder(p) : null),
+      read: async (f) => texts.get(f.path), cachedRead: async (f) => texts.get(f.path),
+      createFolder: async () => {}, create: write, modify: (f, t) => write(f.path, t),
+    },
+  };
+  for (const [p, t] of Object.entries(files)) await write(p, t);
+  const d = {
+    app, texts, write, plugin: null,
+    async start() { d.plugin = new UsPlugin(app); await d.plugin.onload(); await d.plugin.startMarkers(); return d; },
+    async restart() { for (const k of Object.keys(on)) delete on[k]; app.active = null; return d.start(); },
+    async open(p) { app.dom.pointerdown({ target: "file list" }); app.active = p; fire("w:file-open"); await wait(8000); },
+    async type(p, t) { app.dom.keydown({ target: "note" }); await wait(2000); await write(p, t); await wait(8000); },
+    rename(a, b) { const f = nodes.get(a); texts.set(b, texts.get(a)); texts.delete(a); nodes.delete(a); f.path = b; nodes.set(b, f); fire("v:rename", f, a); },
+    remove(p) { const f = nodes.get(p); texts.delete(p); nodes.delete(p); fire("v:delete", f); },
+    labels: () => d.plugin.inbox().map((i) => `${i.label} ${i.path.split("/").pop()}`),
+    why: () => d.plugin.inbox()[0]?.why,
+  };
+  return d.start();
+}
+async function sync(from, to) {
+  for (const [p, t] of from.texts) if (to.texts.get(p) !== t) await to.write(p, t);
+  await settle();
+}
+
+const A = "Us/Date ideas/a.md", B = "Us/Date ideas/b.md", W = "Us/Worries/w.md";
+const start = { [A]: "one", [B]: "two" };
+const worry = (status, body = "", extra = "") => `---\nauthor: "Sam"\nstatus: "${status}"${extra}\n---\n> [!worry] Sam · x\n> hm\n\n## Replies\n${body}`;
+const reply = (name) => `\n> [!reply] ${name} · x\n> ok\n`;
+
+test("the first run starts empty; later changes are marked for the other person only", async () => {
+  const alex = await device("Alex", start), sam = await device("Sam", start);
+  assert.deepEqual(alex.labels(), []);
+  await sam.open(A);
+  await sam.type(A, "one, edited");
+  await sam.write("Us/Date ideas/c.md", "three");
+  await sync(sam, alex);
+  assert.deepEqual(alex.labels().sort(), ["New c.md", "Updated a.md"]);
+  assert.ok(!sam.labels().includes("Updated a.md"));
+  await alex.open(A);
+  assert.deepEqual(alex.labels(), ["New c.md"]);
+});
+
+test("a sync that rewrites the same text is not an update", async () => {
+  const alex = await device("Alex", start);
+  await alex.write(A, "one\r\n\n");
+  assert.deepEqual(alex.labels(), []);
+});
+
+test("reading on one of your devices clears your other one, not your partner's", async () => {
+  const mac = await device("Alex", start), phone = await device("Alex", start), sam = await device("Sam", start);
+  for (const d of [mac, phone, sam]) await d.write(A, "one, new text");
+  await mac.open(A);
+  assert.deepEqual(phone.labels(), ["Updated a.md"]);
+  await sync(mac, phone); await sync(mac, sam);
+  assert.deepEqual(phone.labels(), []);
+  assert.deepEqual(sam.labels(), ["Updated a.md"]);
+});
+
+test("your own edit on one device is not news on your other one", async () => {
+  const mac = await device("Alex", start), phone = await device("Alex", start);
+  await mac.open(A);
+  await mac.type(A, "one, my edit");
+  await sync(mac, phone);
+  assert.deepEqual(phone.labels(), []);
+});
+
+test("a sync into a note left open is still marked, until you touch the note", async () => {
+  const alex = await device("Alex", start);
+  await alex.open(A);
+  await wait(60000);
+  await alex.write(A, "one, from sync");
+  await wait(60000);
+  assert.deepEqual(alex.labels(), ["Updated a.md"]);
+  alex.app.dom.pointerdown({ target: "note" });
+  await wait(2000);
+  assert.deepEqual(alex.labels(), []);
+});
+
+test("renaming here or on another device does not mark a note", async () => {
+  const alex = await device("Alex", start);
+  alex.rename(A, "Us/Date ideas/a2.md");
+  alex.remove(B);
+  await alex.write("Us/Date ideas/b2.md", "two");
+  assert.deepEqual(alex.labels(), []);
+});
+
+test("markers survive a restart, and changes made while closed are found", async () => {
+  const alex = await device("Alex", start);
+  await alex.write(A, "one, new");
+  await wait(10000);
+  await alex.restart();
+  assert.deepEqual(alex.labels(), ["Updated a.md"]);
+});
+
+test("adding your own line keeps an unseen marker, and does not create one", async () => {
+  const alex = await device("Alex", start);
+  const file = alex.app.vault.getAbstractFileByPath(A);
+  await alex.plugin.ownWrite(file, () => alex.write(A, "one, mine"));
+  assert.deepEqual(alex.labels(), []);
+  await alex.write(A, "one, mine, theirs");
+  await alex.plugin.ownWrite(file, () => alex.write(A, "one, mine, theirs, mine"));
+  assert.deepEqual(alex.labels(), ["Updated a.md"]);
+});
+
+test("worries: whose turn it is, and why", async () => {
+  const alex = await device("Alex", { [W]: worry("open") }), sam = await device("Sam", { [W]: worry("open") });
+  assert.match(alex.why(), /Sam shared a worry/);
+  assert.equal(sam.why(), undefined);
+  await alex.open(W); // reading is not replying
+  assert.deepEqual(alex.labels(), ["Reply w.md"]);
+  await alex.write(W, worry("answered", reply("Alex")));
+  assert.equal(alex.why(), undefined);
+  await alex.write(W, worry("answered", reply("Alex") + reply("Sam")));
+  assert.match(alex.why(), /Sam wrote again/);
+  await alex.write(W, worry("answered", reply("Alex") + reply("Sam"), "\nconcluded: true"));
+  assert.equal(alex.why(), undefined);
+});
+
+test("asking for a reply shows the reason to the other person only", async () => {
+  const text = `---\nadded_by: "Alex"\nreply_asked_by: "Sam"\nreply_why: "Does Saturday work?"\n---\n# x`;
+  const alex = await device("Alex", { [A]: text }), sam = await device("Sam", { [A]: text });
+  assert.equal(alex.why(), "Sam asked: Does Saturday work?");
+  assert.equal(sam.why(), undefined);
+});

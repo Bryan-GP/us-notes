@@ -33,3 +33,47 @@
   border: 1px solid var(--background-modifier-border);
   box-shadow: 0 2px 8px rgba(0, 0, 0, 0.25);
 }
+
+/* Markers in the file list: the words and colours come from main.js */
+.nav-file-title::after,
+.nav-folder.is-collapsed > .nav-folder-title::after {
+  flex: 0 0 auto;
+  align-self: center;
+  margin-left: auto;
+  padding: 0 7px;
+  border-radius: 8px;
+  color: #fff;
+  font-size: 11px;
+  font-weight: 700;
+  line-height: 17px;
+}
+
+/* Count on the floating heart */
+.us-fab { overflow: visible; }
+.us-fab[data-count]::after {
+  content: attr(data-count);
+  position: absolute;
+  top: -4px;
+  right: -4px;
+  min-width: 20px;
+  padding: 0 5px;
+  border-radius: 10px;
+  background: #e5484d;
+  color: #fff;
+  font-size: 12px;
+  font-weight: 700;
+  line-height: 20px;
+}
+
+/* The line at the top of a note that needs your reply */
+.us-banner {
+  display: flex;
+  flex: 0 0 auto;
+  align-items: center;
+  gap: 12px;
+  padding: 8px 16px;
+  border-left: 4px solid #e5484d;
+  background: var(--background-secondary);
+  line-height: 1.5;
+}
+.us-banner span { flex: 1; }
