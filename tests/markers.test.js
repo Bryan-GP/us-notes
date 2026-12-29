@@ -10,7 +10,7 @@ Date.now = () => now;
 const timers = new Map();
 let timerId = 0;
 
-class TFile { constructor(path) { this.path = path; } get name() { return this.path.split("/").pop(); } get extension() { return this.name.split(".").pop(); } }
+class TFile { constructor(path) { this.path = path; } get basename() { return this.name.replace(/\.\w+$/, ""); } get name() { return this.path.split("/").pop(); } get extension() { return this.name.split(".").pop(); } }
 class TFolder { constructor(path) { this.path = path; } }
 class MarkdownView {}
 class Plugin {
@@ -78,7 +78,7 @@ async function device(name, files = {}) {
     loadLocalStorage: (k) => (k in store ? JSON.parse(store[k]) : null),
     saveLocalStorage: (k, v) => { store[k] = JSON.stringify(v); },
     fileManager: {
-      renameFile: async () => {},
+      renameFile: async (f, to) => d.rename(f.path, to),
       processFrontMatter: async (f, fn) => {
         const text = texts.get(f.path), fm = frontmatter(text);
         fn(fm);
@@ -89,7 +89,7 @@ async function device(name, files = {}) {
     metadataCache: { on: listen("m:"), getFileCache: (f) => ({ frontmatter: frontmatter(texts.get(f.path) || "") }) },
     workspace: {
       on: listen("w:"), onLayoutReady: () => {}, iterateAllLeaves: (fn) => { view.file = nodes.get(app.active); fn({ view }); },
-      getActiveFile: () => nodes.get(app.active) || null, getActiveViewOfType: () => view,
+      getLeaf: () => ({ openFile: async () => {} }), getActiveFile: () => nodes.get(app.active) || null, getActiveViewOfType: () => view,
     },
     vault: {
       on: listen("v:"), getRoot: () => folder(""), getFiles: () => [...nodes.values()],
@@ -318,4 +318,23 @@ test("ticking straight after typing keeps the text that was not saved yet", asyn
   await alex.plugin.setReplied(alex.app.vault.getAbstractFileByPath(W), true);
   assert.match(alex.texts.get(W), /reply_from: "Sam"[\s\S]*Just typed\./);
   assert.deepEqual(alex.labels(), []);
+});
+
+test("new notes are named without the date, and never share a name", async () => {
+  const alex = await device("Alex", { "Archive/Date ideas/Picnic.md": "old" });
+  const add = async (title) => (await alex.plugin.newNote("date", title, `# ${title}`)).path;
+  assert.equal(await add("Pottery"), "Us/Date ideas/Pottery.md");
+  assert.equal(await add("pottery"), "Us/Date ideas/pottery 2.md");
+  assert.equal(await add("Picnic"), "Us/Date ideas/Picnic 2.md"); // an archived one has that name
+  assert.deepEqual(alex.labels(), []);
+});
+
+test("archiving: a different note with the same name moves too, the same note is not doubled", async () => {
+  const note = (created) => `---\ncreated: "${created}"\nconcluded: true\n---\n# x`;
+  const other = await device("Alex", { "Archive/Date ideas/a.md": note("Monday") });
+  await other.write(A, note("Tuesday")); await wait(100);
+  assert.deepEqual([...other.texts.keys()].filter((p) => p.endsWith(".md")).sort(), ["Archive/Date ideas/a 2.md", "Archive/Date ideas/a.md"]);
+  const again = await device("Alex", { "Archive/Date ideas/a.md": note("Monday") });
+  await again.write(A, note("Monday")); await wait(100);
+  assert.deepEqual([...again.texts.keys()].filter((p) => p.endsWith(".md")).sort(), ["Archive/Date ideas/a.md", A]);
 });

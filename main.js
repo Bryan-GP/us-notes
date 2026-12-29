@@ -13,6 +13,7 @@
  * v0.13: write your reply in the note, then tick "<your name> has replied" in
  *       the bar at the top. It becomes the other person's turn. The bar can
  *       also set whose turn it is.
+ * v0.14: new notes are named by their title only. The date is in "created".
  */
 const {
   Plugin, Modal, Setting, Notice, PluginSettingTab, TFile, TFolder, Menu, Platform,
@@ -733,9 +734,14 @@ module.exports = class UsPlugin extends Plugin {
       if (fm.concluded && file.path.startsWith(live + "/")) dest = arch;
       else if (!fm.concluded && file.path.startsWith(arch + "/")) dest = live;
       if (!dest) continue;
-      const target = normalizePath(`${dest}/${file.name}`);
-      // Already there (e.g. the other phone moved it first): leave it, so no duplicates.
-      if (this.app.vault.getAbstractFileByPath(target)) return;
+      let target = normalizePath(`${dest}/${file.name}`);
+      const there = this.app.vault.getAbstractFileByPath(target);
+      if (there) {
+        // The same note (e.g. the other phone moved it first): leave it, so no duplicates.
+        if (!fm.created || this.fm(there).created === fm.created) return;
+        // A different note with the same name: move this one under a free name.
+        target = this.freePath(dest, file.basename);
+      }
       this.moving.add(file.path);
       try {
         await this.ensureFolderDeep(dest);
@@ -756,13 +762,24 @@ module.exports = class UsPlugin extends Plugin {
     return this.app.vault.create(path, initial);
   }
 
-  /* One new note per item: "<folder>/DD-MM-YYYY <first words>.md" (never overwrites). */
+  /* A free path for "<name>.md" in `folder`, adding 2, 3… if the name is taken there
+   * or in `alsoFreeIn`. Capitals are ignored, because Macs and iPhones ignore them. */
+  freePath(folder, name, alsoFreeIn) {
+    const taken = new Set();
+    for (const dir of [folder, alsoFreeIn]) {
+      const found = dir && this.app.vault.getAbstractFileByPath(dir);
+      if (found instanceof TFolder) for (const c of found.children) taken.add(c.name.toLowerCase());
+    }
+    let free = `${name}.md`;
+    for (let n = 2; taken.has(free.toLowerCase()); n++) free = `${name} ${n}.md`;
+    return normalizePath(`${folder}/${free}`);
+  }
+
+  /* One new note per item: "<folder>/<first words>.md" (never overwrites). */
   async newNote(kind, title, content) {
     const folder = this.p(KINDS[kind].folder);
     await this.ensureFolder(folder);
-    const base = `${folder}/${moment().format("DD-MM-YYYY")} ${safeName(title)}`;
-    let path = normalizePath(`${base}.md`);
-    for (let n = 2; this.app.vault.getAbstractFileByPath(path); n++) path = normalizePath(`${base} ${n}.md`);
+    const path = this.freePath(folder, safeName(title), this.real(`Archive/${KINDS[kind].folder}`));
     const file = await this.app.vault.create(path, content);
     await this.ownWrite(file, null);
     await this.app.workspace.getLeaf(false).openFile(file);
