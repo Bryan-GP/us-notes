@@ -10,7 +10,7 @@ Date.now = () => now;
 const timers = new Map();
 let timerId = 0;
 
-class TFile { constructor(path) { this.path = path; } get name() { return this.path.split("/").pop(); } get extension() { return this.name.split(".").pop(); } }
+class TFile { constructor(path) { this.path = path; } get basename() { return this.name.replace(/\.\w+$/, ""); } get name() { return this.path.split("/").pop(); } get extension() { return this.name.split(".").pop(); } }
 class TFolder { constructor(path) { this.path = path; } }
 class MarkdownView {}
 class Plugin {
@@ -78,7 +78,7 @@ async function device(name, files = {}) {
     loadLocalStorage: (k) => (k in store ? JSON.parse(store[k]) : null),
     saveLocalStorage: (k, v) => { store[k] = JSON.stringify(v); },
     fileManager: {
-      renameFile: async () => {},
+      renameFile: async (f, to) => d.rename(f.path, to),
       processFrontMatter: async (f, fn) => {
         const text = texts.get(f.path), fm = frontmatter(text);
         fn(fm);
@@ -89,7 +89,7 @@ async function device(name, files = {}) {
     metadataCache: { on: listen("m:"), getFileCache: (f) => ({ frontmatter: frontmatter(texts.get(f.path) || "") }) },
     workspace: {
       on: listen("w:"), onLayoutReady: () => {}, iterateAllLeaves: (fn) => { view.file = nodes.get(app.active); fn({ view }); },
-      getActiveFile: () => nodes.get(app.active) || null, getActiveViewOfType: () => view,
+      getLeaf: () => ({ openFile: async () => {} }), getActiveFile: () => nodes.get(app.active) || null, getActiveViewOfType: () => view,
     },
     vault: {
       on: listen("v:"), getRoot: () => folder(""), getFiles: () => [...nodes.values()],
@@ -318,4 +318,48 @@ test("ticking straight after typing keeps the text that was not saved yet", asyn
   await alex.plugin.setReplied(alex.app.vault.getAbstractFileByPath(W), true);
   assert.match(alex.texts.get(W), /reply_from: "Sam"[\s\S]*Just typed\./);
   assert.deepEqual(alex.labels(), []);
+});
+
+test("new notes are named without the date, and never share a name", async () => {
+  const alex = await device("Alex", { "Archive/Date ideas/Picnic.md": "old" });
+  const add = async (title) => (await alex.plugin.newNote("date", title, `# ${title}`)).path;
+  assert.equal(await add("Pottery"), "Us/Date ideas/Pottery.md");
+  assert.equal(await add("pottery"), "Us/Date ideas/pottery 2.md");
+  assert.equal(await add("Picnic"), "Us/Date ideas/Picnic 2.md"); // an archived one has that name
+  assert.deepEqual(alex.labels(), []);
+});
+
+test("archiving: a different note with the same name moves too, the same note is not doubled", async () => {
+  const note = (created) => `---\ncreated: "${created}"\nconcluded: true\n---\n# x`;
+  const other = await device("Alex", { "Archive/Date ideas/a.md": note("Monday") });
+  await other.write(A, note("Tuesday")); await wait(100);
+  assert.deepEqual([...other.texts.keys()].filter((p) => p.endsWith(".md")).sort(), ["Archive/Date ideas/a 2.md", "Archive/Date ideas/a.md"]);
+  const again = await device("Alex", { "Archive/Date ideas/a.md": note("Monday") });
+  await again.write(A, note("Monday")); await wait(100);
+  assert.deepEqual([...again.texts.keys()].filter((p) => p.endsWith(".md")).sort(), ["Archive/Date ideas/a.md", A]);
+});
+
+test("taking the dates off existing names: only dated ones, no clashes, no new markers, and undo", async () => {
+  const D = "Us/Date ideas/", note = (x) => `---\ncreated: "15 Dec 2026, 10:00"\n---\n# ${x}`;
+  const files = {
+    [`${D}15-12-2026 Pottery.md`]: note(1), [`${D}16-12-2026 Pottery.md`]: note(2),
+    [`${D}15-12-2026 Film Wed 30 Dec.md`]: note(3), [`${D}15-12-2026 No date inside.md`]: "x",
+    [`${D}15-12-2026.md`]: note(4), [`${D}Picnic.md`]: note(5), "Us/15-12-2026 Not an item.md": note(6),
+  };
+  const alex = await device("Alex", files), sam = await device("Sam", files);
+  const names = (d) => [...d.texts.keys()].filter((p) => p.endsWith(".md")).map((p) => p.split("/").pop()).sort();
+  const before = names(alex);
+  const { plan, skipped } = alex.plugin.datesOffPlan();
+  assert.deepEqual(names(alex), before); // looking at the plan changes nothing
+  assert.deepEqual(skipped.sort(), ["15-12-2026 No date inside.md", "15-12-2026.md"]);
+  await alex.plugin.renameAll(plan, true);
+  assert.deepEqual(names(alex), ["15-12-2026 No date inside.md", "15-12-2026 Not an item.md", "15-12-2026.md", "Film Wed 30 Dec.md", "Picnic.md", "Pottery 2.md", "Pottery.md"]);
+  assert.deepEqual(alex.labels(), []);
+  for (const { from } of plan) sam.remove(from); // how a rename arrives by sync
+  await sync(alex, sam);
+  assert.deepEqual(sam.labels(), []);
+  const back = alex.plugin.settings.datesTakenOff.map(({ from, to }) => ({ from: to, to: from }));
+  await alex.plugin.renameAll(back, false);
+  assert.deepEqual(names(alex), before);
+  assert.deepEqual(alex.plugin.settings.datesTakenOff, []);
 });
