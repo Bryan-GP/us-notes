@@ -338,3 +338,28 @@ test("archiving: a different note with the same name moves too, the same note is
   await again.write(A, note("Monday")); await wait(100);
   assert.deepEqual([...again.texts.keys()].filter((p) => p.endsWith(".md")).sort(), ["Archive/Date ideas/a.md", A]);
 });
+
+test("taking the dates off existing names: only dated ones, no clashes, no new markers, and undo", async () => {
+  const D = "Us/Date ideas/", note = (x) => `---\ncreated: "15 Dec 2026, 10:00"\n---\n# ${x}`;
+  const files = {
+    [`${D}15-12-2026 Pottery.md`]: note(1), [`${D}16-12-2026 Pottery.md`]: note(2),
+    [`${D}15-12-2026 Film Wed 30 Dec.md`]: note(3), [`${D}15-12-2026 No date inside.md`]: "x",
+    [`${D}15-12-2026.md`]: note(4), [`${D}Picnic.md`]: note(5), "Us/15-12-2026 Not an item.md": note(6),
+  };
+  const alex = await device("Alex", files), sam = await device("Sam", files);
+  const names = (d) => [...d.texts.keys()].filter((p) => p.endsWith(".md")).map((p) => p.split("/").pop()).sort();
+  const before = names(alex);
+  const { plan, skipped } = alex.plugin.datesOffPlan();
+  assert.deepEqual(names(alex), before); // looking at the plan changes nothing
+  assert.deepEqual(skipped.sort(), ["15-12-2026 No date inside.md", "15-12-2026.md"]);
+  await alex.plugin.renameAll(plan, true);
+  assert.deepEqual(names(alex), ["15-12-2026 No date inside.md", "15-12-2026 Not an item.md", "15-12-2026.md", "Film Wed 30 Dec.md", "Picnic.md", "Pottery 2.md", "Pottery.md"]);
+  assert.deepEqual(alex.labels(), []);
+  for (const { from } of plan) sam.remove(from); // how a rename arrives by sync
+  await sync(alex, sam);
+  assert.deepEqual(sam.labels(), []);
+  const back = alex.plugin.settings.datesTakenOff.map(({ from, to }) => ({ from: to, to: from }));
+  await alex.plugin.renameAll(back, false);
+  assert.deepEqual(names(alex), before);
+  assert.deepEqual(alex.plugin.settings.datesTakenOff, []);
+});

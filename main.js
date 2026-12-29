@@ -14,6 +14,7 @@
  *       the bar at the top. It becomes the other person's turn. The bar can
  *       also set whose turn it is.
  * v0.14: new notes are named by their title only. The date is in "created".
+ *       "Take the dates off note names" does the same for older notes.
  */
 const {
   Plugin, Modal, Setting, Notice, PluginSettingTab, TFile, TFolder, Menu, Platform,
@@ -199,6 +200,32 @@ class PickModal extends FuzzySuggestModal {
   onChooseItem(item) { this.onPick(item); }
 }
 
+/* ---------- show the renames, then ask ---------- */
+
+class RenameModal extends Modal {
+  constructor(app, title, plan, skipped, onYes) {
+    super(app);
+    Object.assign(this, { titleLine: title, plan, skipped, onYes });
+  }
+  onOpen() {
+    const { contentEl } = this;
+    const name = (path) => path.split("/").pop().replace(/\.md$/, "");
+    contentEl.createEl("h3", { text: this.titleLine });
+    contentEl.createEl("p", { text: "Only the names change. Do this on one device: the new names sync to the others." });
+    const list = contentEl.createEl("ul", { cls: "us-renames" });
+    for (const { from, to } of this.plan) list.createEl("li", { text: `${name(from)} → ${name(to)}` });
+    if (this.skipped.length) {
+      contentEl.createEl("p", { text: "These stay as they are, because they have no title after the date or no date inside:" });
+      const kept = contentEl.createEl("ul", { cls: "us-renames" });
+      for (const s of this.skipped) kept.createEl("li", { text: name(s) });
+    }
+    new Setting(contentEl)
+      .addButton((b) => b.setButtonText(`Rename ${this.plan.length}`).setCta().onClick(() => { this.close(); this.onYes(); }))
+      .addButton((b) => b.setButtonText("Cancel").onClick(() => this.close()));
+  }
+  onClose() { this.contentEl.empty(); }
+}
+
 /* ---------- the plugin ---------- */
 
 module.exports = class UsPlugin extends Plugin {
@@ -228,6 +255,8 @@ module.exports = class UsPlugin extends Plugin {
     cmd("future-conversation", "Add a future conversation", () => this.futureConversation());
     cmd("show-talks", "Show future conversations", () => this.showList("talk", ["to talk about", "agreed"]));
     cmd("whats-new", "What's new", () => this.showInbox());
+    cmd("dates-off", "Take the dates off note names", () => this.datesOff());
+    cmd("dates-back", "Put the dates back on note names", () => this.datesBack());
     cmd("ask-reply", "Ask for a reply on this note", () => this.askForReply());
     cmd("mark-all-read", "Mark all as read", () => this.markAllRead());
     this.app.workspace.onLayoutReady(() => this.startMarkers());
@@ -764,8 +793,8 @@ module.exports = class UsPlugin extends Plugin {
 
   /* A free path for "<name>.md" in `folder`, adding 2, 3… if the name is taken there
    * or in `alsoFreeIn`. Capitals are ignored, because Macs and iPhones ignore them. */
-  freePath(folder, name, alsoFreeIn) {
-    const taken = new Set();
+  freePath(folder, name, alsoFreeIn, reserved) {
+    const taken = new Set(reserved);
     for (const dir of [folder, alsoFreeIn]) {
       const found = dir && this.app.vault.getAbstractFileByPath(dir);
       if (found instanceof TFolder) for (const c of found.children) taken.add(c.name.toLowerCase());
@@ -773,6 +802,61 @@ module.exports = class UsPlugin extends Plugin {
     let free = `${name}.md`;
     for (let n = 2; taken.has(free.toLowerCase()); n++) free = `${name} ${n}.md`;
     return normalizePath(`${folder}/${free}`);
+  }
+
+  /* What "Take the dates off" would do: only names that start with a date, and
+   * only when the note also has its date in "created". Nothing is changed here. */
+  datesOffPlan() {
+    const plan = [], skipped = [], reserved = {};
+    for (const { folder: sub } of Object.values(KINDS)) {
+      for (const dir of [this.p(sub), this.real(`Archive/${sub}`)]) {
+        const folder = this.app.vault.getAbstractFileByPath(dir);
+        if (!(folder instanceof TFolder)) continue;
+        for (const file of [...folder.children].sort((a, b) => (a.name < b.name ? -1 : 1))) {
+          if (!(file instanceof TFile) || file.extension !== "md") continue;
+          const dated = /^(?:\d{2}-\d{2}-\d{4}|\d{4}-\d{2}-\d{2})(?![\d-])[ _]*(.*)$/.exec(file.basename);
+          if (!dated) continue;
+          if (!dated[1] || !/\d{4}/.test(String(this.fm(file).created ?? ""))) { skipped.push(file.name); continue; }
+          const to = this.freePath(dir, dated[1], null, (reserved[dir] ||= new Set()));
+          reserved[dir].add(to.split("/").pop().toLowerCase());
+          plan.push({ from: file.path, to });
+        }
+      }
+    }
+    return { plan, skipped };
+  }
+
+  datesOff() {
+    const { plan, skipped } = this.datesOffPlan();
+    if (!plan.length) {
+      new Notice(skipped.length ? `Nothing renamed. ${skipped.length} left as they are: no title or no date inside.` : "No note names start with a date.");
+      return;
+    }
+    new RenameModal(this.app, "Take the dates off note names?", plan, skipped, () => this.renameAll(plan, true)).open();
+  }
+
+  datesBack() {
+    const plan = (this.settings.datesTakenOff || []).map(({ from, to }) => ({ from: to, to: from }));
+    if (!plan.length) { new Notice("No dates to put back. This works only on the device that took them off."); return; }
+    new RenameModal(this.app, "Put the dates back on note names?", plan, [], () => this.renameAll(plan, false)).open();
+  }
+
+  /* Rename through Obsidian, so links between notes keep working. Each rename is
+   * saved in this device's settings at once, so it can be undone. */
+  async renameAll(plan, off) {
+    let done = 0;
+    for (const { from, to } of plan) {
+      const file = this.app.vault.getAbstractFileByPath(from);
+      if (!(file instanceof TFile) || this.app.vault.getAbstractFileByPath(to)) continue;
+      try { await this.app.fileManager.renameFile(file, to); }
+      catch (e) { console.error("Us: could not rename", e); continue; }
+      done++;
+      const log = this.settings.datesTakenOff || [];
+      this.settings.datesTakenOff = off ? [...log, { from, to }] : log.filter((l) => l.to !== from);
+      await this.saveSettings();
+    }
+    const missed = plan.length - done;
+    new Notice(`${done} renamed.${missed ? ` ${missed} could not be renamed and stay as they are.` : ""}`);
   }
 
   /* One new note per item: "<folder>/<first words>.md" (never overwrites). */

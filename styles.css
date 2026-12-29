@@ -99,3 +99,6 @@ body { --us-reply: #ce2c31; }
   min-height: 32px; /* easy to tap on a phone */
   font-weight: 700;
 }
+
+/* The list of old and new names */
+.us-renames { max-height: 40vh; overflow-y: auto; line-height: 1.5; }
