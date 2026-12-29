@@ -33,3 +33,60 @@
   border: 1px solid var(--background-modifier-border);
   box-shadow: 0 2px 8px rgba(0, 0, 0, 0.25);
 }
+
+/* Red is only for "your turn to reply". Each person's own colour is set in main.js. */
+body { --us-reply: #ce2c31; }
+
+/* Markers in the file list: which rows get them comes from main.js */
+.nav-file-title::before {
+  flex: 0 0 auto;
+  align-self: center;
+  width: 8px;
+  height: 8px;
+  margin-right: 6px;
+  border-radius: 50%;
+}
+.nav-file-title::after,
+.nav-folder.is-collapsed > .nav-folder-title::after {
+  flex: 0 0 auto;
+  align-self: center;
+  margin-left: auto;
+  padding: 0 7px;
+  border-radius: 8px;
+  background: #60646c;
+  color: #fff;
+  font-size: 11px;
+  font-weight: 700;
+  line-height: 17px;
+}
+
+/* Count on the floating heart */
+.us-fab { overflow: visible; }
+.us-fab[data-count]::after {
+  content: attr(data-count);
+  position: absolute;
+  top: -4px;
+  right: -4px;
+  min-width: 20px;
+  padding: 0 5px;
+  border-radius: 10px;
+  background: var(--us-reply);
+  color: #fff;
+  font-size: 12px;
+  font-weight: 700;
+  line-height: 20px;
+}
+
+/* The line at the top of a note: whose turn it is to reply */
+.us-banner {
+  display: flex;
+  flex: 0 0 auto;
+  align-items: center;
+  gap: 12px;
+  padding: 8px 16px;
+  border-left: 4px solid var(--us-reply);
+  background: var(--background-secondary);
+  line-height: 1.5;
+}
+.us-banner.us-theirs { border-left-color: var(--us-them); }
+.us-banner span { flex: 1; }
