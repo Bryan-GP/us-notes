@@ -96,11 +96,13 @@ async function device(name, files = {}) {
     async start() { d.plugin = new UsPlugin(app); await d.plugin.onload(); await d.plugin.startMarkers(); return d; },
     async restart() { for (const k of Object.keys(on)) delete on[k]; app.active = null; return d.start(); },
     async open(p) { app.dom.pointerdown({ target: "file list" }); app.active = p; fire("w:file-open"); await wait(8000); },
-    async type(p, t) { app.dom.keydown({ target: "note" }); await wait(2000); await write(p, t); await wait(8000); },
+    async type(p, t) { app.dom.keydown({ target: "note", key: "x" }); await wait(2000); await write(p, t); await wait(8000); },
     rename(a, b) { const f = nodes.get(a); texts.set(b, texts.get(a)); texts.delete(a); nodes.delete(a); f.path = b; nodes.set(b, f); fire("v:rename", f, a); },
     remove(p) { const f = nodes.get(p); texts.delete(p); nodes.delete(p); fire("v:delete", f); },
     labels: () => d.plugin.inbox().map((i) => `${i.label} ${i.path.split("/").pop()}`),
     why: () => d.plugin.inbox()[0]?.why,
+    who: (p) => d.plugin.editorOf(p),
+    turn: (p) => d.plugin.notes.get(p).turn,
   };
   return d.start();
 }
@@ -193,12 +195,17 @@ test("worries: whose turn it is, and why", async () => {
   const alex = await device("Alex", { [W]: worry("open") }), sam = await device("Sam", { [W]: worry("open") });
   assert.match(alex.why(), /Sam shared a worry/);
   assert.equal(sam.why(), undefined);
+  assert.deepEqual(sam.turn(W), { mine: false, why: "Partner has not replied to your worry yet" });
   await alex.open(W); // reading is not replying
   assert.deepEqual(alex.labels(), ["Reply w.md"]);
-  await alex.write(W, worry("answered", reply("Alex")));
-  assert.equal(alex.why(), undefined);
+  for (const d of [alex, sam]) {
+    await d.write(W, worry("answered", reply("Alex")));
+    assert.equal(d.turn(W), null);
+  }
   await alex.write(W, worry("answered", reply("Alex") + reply("Sam")));
   assert.match(alex.why(), /Sam wrote again/);
+  await sam.write(W, worry("answered", reply("Alex") + reply("Sam")));
+  assert.equal(sam.turn(W).mine, false);
   await alex.write(W, worry("answered", reply("Alex") + reply("Sam"), "\nconcluded: true"));
   assert.equal(alex.why(), undefined);
 });
@@ -208,4 +215,31 @@ test("asking for a reply shows the reason to the other person only", async () =>
   const alex = await device("Alex", { [A]: text }), sam = await device("Sam", { [A]: text });
   assert.equal(alex.why(), "Sam asked: Does Saturday work?");
   assert.equal(sam.why(), undefined);
+  assert.deepEqual(sam.turn(A), { mine: false, why: "You asked: Does Saturday work?" });
+});
+
+test("the title colour goes by who updated the note last, on every device", async () => {
+  const mac = await device("Alex", start), phone = await device("Alex", start), sam = await device("Sam", start);
+  const all = async (from) => { for (const d of [mac, phone, sam]) if (d !== from) await sync(from, d); };
+  assert.equal(mac.who(A), null); // older note that names nobody
+  await sam.open(A);
+  await sam.type(A, "one, Sam");
+  await all(sam);
+  assert.deepEqual([sam, mac, phone].map((d) => d.who(A)), ["me", "them", "them"]);
+  await mac.open(A); // looking does not change who wrote it
+  await all(mac);
+  assert.deepEqual([sam, mac, phone].map((d) => d.who(A)), ["me", "them", "them"]);
+  await mac.type(A, "one, Sam, Alex");
+  await all(mac);
+  assert.deepEqual([sam, mac, phone].map((d) => d.who(A)), ["them", "me", "me"]);
+});
+
+test("your partner's update keeps their colour after you look, even without their seen file", async () => {
+  const alex = await device("Alex", { [A]: `---\nadded_by: "Alex"\n---\none` });
+  assert.equal(alex.who(A), "me");
+  await alex.write(A, `---\nadded_by: "Alex"\n---\none, Sam`);
+  assert.equal(alex.who(A), "them");
+  await alex.open(A);
+  assert.deepEqual(alex.labels(), []);
+  assert.equal(alex.who(A), "them");
 });

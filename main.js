@@ -7,15 +7,16 @@
  * v0.10: "Open heart menu" command, for the phone toolbar when the ribbon is hidden.
  *       Untick it inside Archive/ → it moves back.
  * v0.11: floating ❤️ button on phones: one tap opens the heart menu.
- * v0.12: markers. "New" / "Updated" until you have looked at a note, and
- *       "Reply" (with the reason) when a note is waiting for you.
+ * v0.12: markers. A note's title takes the colour of whoever updated it last.
+ *       "New" / "Updated" until you have looked at it. "Reply" when it is your
+ *       turn and "Waiting" when it is your partner's, both with the reason.
  */
 const {
   Plugin, Modal, Setting, Notice, PluginSettingTab, TFile, TFolder, Menu, Platform,
   FuzzySuggestModal, MarkdownView, normalizePath, moment,
 } = require("obsidian");
 
-const DEFAULTS = { myName: "", partnerName: "Partner", folder: "Us", floatingHeart: true };
+const DEFAULTS = { myName: "", partnerName: "Partner", folder: "Us", floatingHeart: true, myColour: "#0d74ce", partnerColour: "#8e4ec6" };
 
 /* Each kind of item: its folder and the statuses it can have (first = new). */
 const KINDS = {
@@ -98,19 +99,37 @@ function fingerprint(text) {
   return (4294967296 * (2097151 & b) + (a >>> 0)).toString(36);
 }
 
-/* Why this note needs a reply from `me`, or null if it does not. */
-function replyReason(kind, fm, text, me) {
+/* Whose turn it is to reply, and why: { mine, why }, or null if nobody's. */
+function replyTurn(kind, fm, text, me, partner) {
   if (!kind || !me || fm.concluded === true) return null;
-  if (fm.reply_asked_by && !same(fm.reply_asked_by, me)) {
-    return fm.reply_why ? `${fm.reply_asked_by} asked: ${fm.reply_why}` : `${fm.reply_asked_by} asked for a reply`;
+  if (fm.reply_asked_by) {
+    const mine = !same(fm.reply_asked_by, me);
+    const who = mine ? fm.reply_asked_by : "You";
+    return { mine, why: fm.reply_why ? `${who} asked: ${fm.reply_why}` : `${who} asked for a reply` };
   }
-  if (kind !== "worry" || !fm.author || same(fm.author, me)) return null;
+  if (kind !== "worry" || !fm.author) return null;
+  const mine = !same(fm.author, me);
   // Names of everyone who replied, oldest first.
   const replies = [...text.matchAll(/^> \[!reply\][+-]? *(.+?) · /gm)].map((m) => m[1]);
-  const mine = replies.some((n) => same(n, me));
-  if (!mine) return fm.status === "open" ? `${fm.author} shared a worry and you have not replied yet` : null;
-  return same(replies[replies.length - 1], me) ? null : `${fm.author} wrote again after your reply`;
+  if (!replies.some((n) => !same(n, fm.author))) {
+    if (fm.status !== "open") return null;
+    return { mine, why: mine ? `${fm.author} shared a worry and you have not replied yet` : `${partner} has not replied to your worry yet` };
+  }
+  if (!same(replies[replies.length - 1], fm.author)) return null;
+  return { mine, why: mine ? `${fm.author} wrote again after your reply` : `you wrote again after ${partner}'s reply` };
 }
+
+/* Who a note itself names as the last writer: the last reply, else its author. */
+function namedWriter(fm, text) {
+  const replies = [...text.matchAll(/^> \[!reply\][+-]? *(.+?) · /gm)];
+  return replies.length ? replies[replies.length - 1][1] : fm.author || fm.added_by || fm.raised_by || null;
+}
+
+/* Colours: the red, green and blue parts of "#rrggbb"; a paler version for dark
+ * mode; and black or white text, whichever is easier to read on it. */
+const rgb = (hex) => [1, 3, 5].map((i) => parseInt(hex.slice(i, i + 2), 16));
+const paler = (hex) => `rgb(${rgb(hex).map((c) => Math.round(c + (255 - c) * 0.45)).join(",")})`;
+const ink = (hex) => { const [x, y, z] = rgb(hex); return x * 0.299 + y * 0.587 + z * 0.114 > 150 ? "#000" : "#fff"; };
 
 /* Text made safe inside a double-quoted CSS string. */
 function cssString(text) {
@@ -220,13 +239,16 @@ module.exports = class UsPlugin extends Plugin {
    * <folder>/us-seen-<device id>.json, with your name inside. Only that device
    * writes that file, so two devices never edit the same one. A note counts as
    * seen if any device with YOUR name has seen this exact text: reading or
-   * editing on the Mac clears the iPhone too, and never touches your partner. */
+   * editing on the Mac clears the iPhone too, and never touches your partner.
+   * Each entry is { h, t, own, them }: the text last seen, when, the text you
+   * last wrote yourself, and the text you know your partner wrote. */
 
   async startMarkers() {
-    this.notes = new Map();     // path → { hash, why, changedAt }
+    this.notes = new Map();     // path → { hash, turn, named, changedAt }
     this.otherSeen = new Map(); // seen file path → { name, seen }, from other devices
     this.lastTouch = 0;         // last tap or key press inside the open note
     this.lastInput = 0;         // last tap or key press anywhere
+    this.lastEdit = 0;          // last typing or ticking inside the open note
     this.styleEl = document.head.createEl("style");
 
     this.device = this.app.loadLocalStorage("us-device");
@@ -248,9 +270,11 @@ module.exports = class UsPlugin extends Plugin {
       this.lookSoon();
       this.drawMarkers();
     }));
-    for (const type of ["pointerdown", "keydown"]) {
-      this.registerDomEvent(document, type, (evt) => this.onInput(evt), { capture: true, passive: true });
-    }
+    const listen = (type, isEdit) => this.registerDomEvent(document, type, (evt) => this.onInput(evt, isEdit(evt)), { capture: true, passive: true });
+    listen("pointerdown", () => false);
+    listen("keydown", (evt) => evt.key?.length === 1 || ["Enter", "Backspace", "Delete", "Tab"].includes(evt.key));
+    listen("input", () => true);
+    listen("change", () => true);
     // Phones can close the app at any time: save as soon as it goes to the background.
     this.registerDomEvent(document, "visibilitychange", () => { if (document.hidden) this.writeSeenFile(); });
 
@@ -302,14 +326,21 @@ module.exports = class UsPlugin extends Plugin {
     const hash = fingerprint(text);
     this.notes.set(file.path, {
       hash,
-      why: replyReason(this.kindOf(file), this.fm(file), text, this.settings.myName),
+      turn: replyTurn(this.kindOf(file), this.fm(file), text, this.settings.myName, this.settings.partnerName),
+      named: namedWriter(this.fm(file), text),
       changedAt: old && old.hash === hash ? old.changedAt : (this.markersReady ? Date.now() : 0),
     });
   }
 
   onNoteText(file, text) {
     if (!this.isTracked(file)) return;
+    const { path } = file;
+    const before = this.notes.get(path)?.hash;
+    const news = this.newsFor(path);
     this.readNote(file, text);
+    // Your own typing. Obsidian saves up to about 2 s after it, so allow 4 s.
+    const typed = this.lastEdit && Date.now() - this.lastEdit < 4000 && this.app.workspace.getActiveFile()?.path === path;
+    if (typed && before && before !== this.notes.get(path).hash) this.wroteOwn(path, !news);
     this.lookSoon();
     this.drawMarkers();
   }
@@ -352,17 +383,42 @@ module.exports = class UsPlugin extends Plugin {
     const maps = this.mySeenMaps();
     if (maps.some((m) => m[path]?.h === note.hash)) return null;
     if (maps.some((m) => Object.values(m).some((s) => s.h === note.hash))) return null;
-    return maps.some((m) => m[path]) ? "Updated" : "New";
+    return maps.some((m) => m[path]?.h) ? "Updated" : "New";
+  }
+
+  /* Who updated the note last: "me", "them", or null if nobody knows. */
+  editorOf(path) {
+    const note = this.notes.get(path);
+    if (!note) return null;
+    const wrote = (seen, key) => seen[path]?.[key] === note.hash || Object.values(seen).some((s) => s[key] === note.hash);
+    const mine = this.mySeenMaps();
+    if (mine.some((m) => wrote(m, "own"))) return "me";
+    const theirs = [...this.otherSeen.values()].filter((d) => !same(d.name, this.settings.myName));
+    if (theirs.some((d) => wrote(d.seen, "own")) || mine.some((m) => wrote(m, "them"))) return "them";
+    // Not written by you and not seen by you: with two people, it was the other one.
+    if (this.newsFor(path)) return "them";
+    // From before the markers existed: go by the name in the note.
+    return note.named ? (same(note.named, this.settings.myName) ? "me" : "them") : null;
   }
 
   markSeen(paths) {
     if (!this.seen) return;
     for (const path of paths) {
       const note = this.notes.get(path);
-      if (note) this.seen[path] = { h: note.hash, t: Date.now() };
+      if (!note) continue;
+      const theirs = this.newsFor(path) && this.editorOf(path) === "them";
+      this.seen[path] = { ...this.seen[path], h: note.hash, t: Date.now(), ...(theirs ? { them: note.hash } : {}) };
     }
     this.saveSeen();
     this.drawMarkers();
+  }
+
+  /* You wrote the current text. `seen` is false if it also holds unseen news. */
+  wroteOwn(path, seen) {
+    if (!this.seen) return;
+    this.seen[path] = { ...this.seen[path], own: this.notes.get(path).hash, t: Date.now() };
+    if (seen) this.markSeen([path]);
+    else { this.saveSeen(); this.drawMarkers(); }
   }
 
   markAllRead() {
@@ -398,11 +454,12 @@ module.exports = class UsPlugin extends Plugin {
 
   /* Looking at a note marks it as seen: it must be on screen, and you must have
    * opened, tapped or typed in it. A sync into a note left open does not count. */
-  onInput(evt) {
+  onInput(evt, isEdit) {
     this.lastInput = Date.now();
     const view = this.app.workspace.getActiveViewOfType(MarkdownView);
     if (view && view.containerEl.contains(evt.target)) {
       this.lastTouch = this.lastInput;
+      if (isEdit) this.lastEdit = this.lastInput;
       this.lookSoon();
     }
   }
@@ -421,11 +478,11 @@ module.exports = class UsPlugin extends Plugin {
   /* Run one of your own writes. If the note had nothing unseen before, it still
    * has nothing unseen after. If it did, the marker stays. */
   async ownWrite(file, write) {
-    const news = this.newsFor(file.path);
-    await write();
-    if (news || !this.notes || !this.isTracked(file)) return;
+    const news = write && this.newsFor(file.path); // no `write`: you have just created the note
+    if (write) await write();
+    if (!this.markersReady || !this.isTracked(file)) return;
     this.readNote(file, await this.app.vault.read(file));
-    this.markSeen([file.path]);
+    this.wroteOwn(file.path, !news);
   }
 
   /* Everything waiting for you: replies first, then news. */
@@ -434,7 +491,8 @@ module.exports = class UsPlugin extends Plugin {
     const items = [];
     for (const [path, note] of this.notes || []) {
       const news = this.newsFor(path);
-      if (note.why || news) items.push({ path, label: note.why ? "Reply" : news, why: note.why, changedAt: note.changedAt });
+      const why = note.turn?.mine ? note.turn.why : null;
+      if (why || news) items.push({ path, label: why ? "Reply" : news, why, changedAt: note.changedAt });
     }
     return items.sort((a, b) => !!b.why - !!a.why || b.changedAt - a.changedAt);
   }
@@ -454,24 +512,37 @@ module.exports = class UsPlugin extends Plugin {
       }, "What's new: pick one to open").open();
   }
 
-  /* Show the markers: words in the file list, a count on closed folders and on
-   * the floating heart, and a line at the top of a note that needs a reply.
-   * The file list is styled by path, so its rows are never edited directly. */
+  /* Show the markers. In the file list, the title takes the colour of whoever
+   * updated the note last. A dot and a word mark news; a word marks whose turn
+   * it is. A closed folder and the floating heart show a count. File names
+   * never change: the list is styled by path. */
   drawMarkers() {
     if (!this.markersReady) return;
     const items = this.inbox();
     const folders = {};
-    const rules = items.map((i) => {
+    for (const i of items) {
       const parts = i.path.split("/");
       for (let n = 1; n < parts.length; n++) {
         const folder = parts.slice(0, n).join("/");
         folders[folder] = (folders[folder] || 0) + 1;
       }
-      const colour = i.why ? "#e5484d" : "#b45309";
-      return `.nav-file-title[data-path=${cssString(i.path)}]::after{content:"${i.label}";background:${colour}}`;
-    });
+    }
+    const { myColour, partnerColour } = this.settings;
+    const rules = [
+      `body{--us-me:${myColour};--us-them:${partnerColour};--us-me-ink:${ink(myColour)};--us-them-ink:${ink(partnerColour)};--us-me-text:${myColour};--us-them-text:${partnerColour}}`,
+      `body.theme-dark{--us-me-text:${paler(myColour)};--us-them-text:${paler(partnerColour)}}`,
+    ];
+    for (const [path, note] of this.settings.myName ? this.notes : []) {
+      const row = `.nav-file-title[data-path=${cssString(path)}]`;
+      const news = this.newsFor(path);
+      const who = this.editorOf(path);
+      if (who) rules.push(`${row}{color:var(--us-${who}-text)!important}`);
+      if (news) rules.push(`${row}{font-weight:700}`, `${row}::before{content:"";background:var(--us-${who})}`);
+      if (note.turn) rules.push(`${row}::after{content:"${note.turn.mine ? "Reply" : "Waiting"}";${note.turn.mine ? "background:var(--us-reply);color:#fff" : ""}}`);
+      else if (news) rules.push(`${row}::after{content:"${news}";background:var(--us-${who});color:var(--us-${who}-ink)}`);
+    }
     for (const [folder, count] of Object.entries(folders)) {
-      rules.push(`.nav-folder.is-collapsed>.nav-folder-title[data-path=${cssString(folder)}]::after{content:"${count}";background:#b45309}`);
+      rules.push(`.nav-folder.is-collapsed>.nav-folder-title[data-path=${cssString(folder)}]::after{content:"${count}"}`);
     }
     this.styleEl.textContent = rules.join("\n");
     if (this.fab) {
@@ -483,18 +554,19 @@ module.exports = class UsPlugin extends Plugin {
     });
   }
 
+  /* The line at the top of an open note: whose turn it is, and why. */
   drawBanner(view) {
-    const why = view.file ? this.notes.get(view.file.path)?.why : null;
-    const old = view.containerEl.querySelector(".us-banner");
-    if (old && old.dataset.why === why && old.dataset.path === view.file.path) return;
-    old?.remove();
-    if (!why) return;
     const file = view.file;
-    const bar = view.containerEl.createDiv({ cls: "us-banner" });
-    bar.dataset.why = why;
-    bar.dataset.path = file.path;
-    bar.createSpan({ text: `Reply needed: ${why}` });
-    bar.createEl("button", { text: "Reply" }).addEventListener("click", () => this.reply(file));
+    const turn = (file && this.notes.get(file.path)?.turn) || null;
+    const key = turn ? `${file.path}|${turn.mine}|${turn.why}` : "";
+    const old = view.containerEl.querySelector(".us-banner");
+    if ((old?.dataset.key || "") === key) return;
+    old?.remove();
+    if (!turn) return;
+    const bar = view.containerEl.createDiv({ cls: `us-banner ${turn.mine ? "us-mine" : "us-theirs"}` });
+    bar.dataset.key = key;
+    bar.createSpan({ text: `${turn.mine ? "Your turn to reply" : `Waiting for ${this.settings.partnerName}`}: ${turn.why}` });
+    if (turn.mine) bar.createEl("button", { text: "Reply" }).addEventListener("click", () => this.reply(file));
     view.containerEl.insertBefore(bar, view.contentEl);
   }
 
@@ -609,7 +681,7 @@ module.exports = class UsPlugin extends Plugin {
     let path = normalizePath(`${base}.md`);
     for (let n = 2; this.app.vault.getAbstractFileByPath(path); n++) path = normalizePath(`${base} ${n}.md`);
     const file = await this.app.vault.create(path, content);
-    await this.ownWrite(file, async () => {});
+    await this.ownWrite(file, null);
     await this.app.workspace.getLeaf(false).openFile(file);
     return file;
   }
@@ -787,7 +859,18 @@ class UsSettingTab extends PluginSettingTab {
       .addText((t) => t.setValue(this.plugin.settings.partnerName).onChange(async (v) => {
         this.plugin.settings.partnerName = v.trim() || "Partner";
         await this.plugin.saveSettings();
+        await this.plugin.rereadNotes();
       }));
+    const colour = (name, key) => new Setting(containerEl)
+      .setName(name)
+      .setDesc("Notes this person updated last show in this colour in the file list, on this device.")
+      .addColorPicker((c) => c.setValue(this.plugin.settings[key]).onChange(async (v) => {
+        this.plugin.settings[key] = v;
+        await this.plugin.saveSettings();
+        this.plugin.drawMarkers();
+      }));
+    colour("Your colour", "myColour");
+    colour("Partner's colour", "partnerColour");
     new Setting(containerEl)
       .setName("Floating heart button")
       .setDesc("Phones only: a ❤️ button on screen that opens the heart menu.")
